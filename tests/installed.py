@@ -152,6 +152,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
+            if case == "limited-plan":
+                return web.Response(status=429, headers={"Retry-After": "999999"})
             status = body["variables"]["input"]["plan"][0]["status"]
             if (case == "lost-plan" and status == "inProgress") or (
                 case.startswith("lost-completion") and status == "completed"
@@ -171,6 +173,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if (
                 case.startswith("lost-result") or case == "lost-completion-chain"
             ) and "Sample verified." in json.dumps(body):
+                if case == "lost-result-backoff":
+                    return web.Response(status=429, headers={"Retry-After": "300"})
                 return web.json_response({"errors": [{"message": "unknown outcome"}]})
             data = {"agentActivityCreate": {"success": True}}
         elif "query Readback" in query:
@@ -242,7 +246,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-completion-stop":
                     prompts.insert(0, prompt("stop", True))
         else:
-            if case == "access-denied" or (
+            if case == "limited-access":
+                return web.Response(status=403, headers={"Retry-After": "3600"})
+            if case == "access-denied":
+                return web.Response(status=401, headers={"Retry-After": "3600"})
+            if (
                 case == "access-renewed"
                 and request.headers.get("Authorization") == "Bearer synthetic"
             ):
@@ -402,7 +410,15 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 assert not records
                 await adapter.disconnect()
                 return
-            if case == "limited-create":
+            if case.startswith("limited-"):
+                import time
+
+                base = time.time()
+                limit = {
+                    "limited-create": 60,
+                    "limited-plan": 86401,
+                    "limited-access": 155,
+                }[case]
                 real_sleep = asyncio.sleep
                 elapsed = 0.0
 
@@ -410,17 +426,26 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     nonlocal elapsed
                     if asyncio.current_task() is adapter.listener:
                         elapsed += delay
-                        assert elapsed <= 60, "Linear blocked the independent notice"
+                        assert elapsed <= limit, "Linear blocked the independent notice"
                         await real_sleep(0)
                     else:
                         await real_sleep(delay)
 
-                with patch("asyncio.sleep", advance_clock):
+                with (
+                    patch("time.time", side_effect=lambda: base + elapsed),
+                    patch("asyncio.sleep", advance_clock),
+                ):
                     assert await adapter.connect()
                     assert adapter.listener is not None
                     await asyncio.wait_for(adapter.listener, timeout=5)
                 await adapter.disconnect()
                 assert len(notices) == 1
+                assert (
+                    len(records)
+                    == {"limited-create": 2, "limited-plan": 3, "limited-access": 5}[
+                        case
+                    ]
+                ), "Retried Linear while throttled"
                 assert (
                     sum("agentSessionCreateOnIssue" in r["query"] for r in records) == 1
                 )
@@ -630,6 +655,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 assert not delivered
                 if case in {"access-denied", "access-missing"}:
                     assert len(notices) == 1 and "access" in notices[0]
+                    if case == "access-denied":
+                        assert sum("query Read(" in r["query"] for r in records) == 1
                     await adapter.poll()
                     assert len(notices) == 1
                     return
@@ -905,6 +932,20 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 else:
                     raise AssertionError("Expected an ambiguous response")
+                if case == "lost-result-backoff":
+                    import time
+
+                    base = time.time()
+                    await adapter.disconnect()
+                    count = len(records)
+                    for offset in (0, 70, 140, 310):
+                        with patch("time.time", return_value=base + offset):
+                            await make().poll()
+                        if offset < 300:
+                            assert len(records) == count and not notices
+                    assert make().store.get("run")["phase"] == "done"
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    return
                 if case.startswith("lost-result-outage"):
                     import time
 
@@ -1164,6 +1205,9 @@ if __name__ == "__main__":
         "access-renewed",
         "access-transient",
         "limited-create",
+        "limited-plan",
+        "limited-access",
+        "lost-result-backoff",
         "lost-result-outage",
         "lost-result-outage-restart",
         "lost-result-hold-expired",

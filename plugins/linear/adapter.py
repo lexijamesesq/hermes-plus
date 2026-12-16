@@ -102,7 +102,7 @@ class Sessions(BasePlatformAdapter):
                 log.warning(
                     "Linear session read or write failed. Check the binding and reconcile pending writes."
                 )
-                delay = exc.retry_delay()
+                delay = 60 if isinstance(exc, AccessDenied) else exc.retry_delay()
             except Exception:
                 log.error(
                     "Linear session polling paused. Check the local state before restarting."
@@ -127,7 +127,10 @@ class Sessions(BasePlatformAdapter):
                     "refused",
                 ):
                     delay = 30
-                await asyncio.sleep(max(delay, 30))
+                delay = max(delay, 30)
+                if valid_record(run) and run["deadline"] > time.time():
+                    delay = min(delay, max(0, run["deadline"] - time.time()))
+                await asyncio.sleep(delay)
                 continue
             pending = run or self.store.get("request")
             if valid_record(pending):
@@ -297,7 +300,11 @@ class Sessions(BasePlatformAdapter):
             except SessionClosed:
                 await self.hold(run, stopped=True)
                 return
-            except AccessDenied:
+            except ProtocolError as error:
+                if error.retry_after:
+                    self.store.set("provider_after", time.time() + error.retry_delay())
+                if not isinstance(error, AccessDenied):
+                    raise
                 pending = run or self.store.get("request")
                 if not valid_record(pending) or not await self.access_lost(pending):
                     raise
@@ -307,6 +314,10 @@ class Sessions(BasePlatformAdapter):
                 "refused",
             ):
                 await notify(self.store, self.recovery_target, held["phase"])
+
+    def provider_delayed(self) -> bool:
+        after = self.store.get("provider_after")
+        return isinstance(after, (float, int)) and time.time() < after
 
     async def access_lost(self, pending: Record) -> bool:
         """Allow credentials to return while idle. Interrupt active work immediately."""
@@ -325,6 +336,8 @@ class Sessions(BasePlatformAdapter):
     async def resolve_or_wait(self, run: Record) -> bool:
         """After three reads, recheck a final result only when another notice is due."""
         now = time.time()
+        if not await self.still_valid(run):
+            return False
         phase = run["phase"]
         previous = self.store.get("readback")
         count = 0
@@ -346,10 +359,10 @@ class Sessions(BasePlatformAdapter):
                     or now < next_check
                 ):
                     return False
-            if now < next_check and now < run["deadline"]:
+            if now < next_check:
                 return True
-        if now >= run["deadline"]:
-            return False
+        if self.provider_delayed():
+            return True
         delay = 60
         try:
             if await self.reconcile_write(run):
@@ -480,6 +493,10 @@ class Sessions(BasePlatformAdapter):
         token = get_scoped_secret("LINEAR_AGENT_TOKEN")
         if not isinstance(token, str) or not token.strip():
             await self.access_lost(pending)
+            return
+        if self.provider_delayed():
+            if self.store.get("access_lost") is not None:
+                await self.access_lost(pending)
             return
         async with aiohttp.ClientSession() as http:
             api = Linear(http)

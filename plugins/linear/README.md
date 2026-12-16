@@ -128,7 +128,9 @@ survive a restart. If notice delivery fails, the adapter checks for a final
 result again when delivery is due and the provider allows another read.
 This check cannot restart work. A missing session ID cannot be recovered by guessing which
 conversation belongs to this request. A rate limit on opening a session
-does not delay the independent notice.
+does not delay the independent notice. The adapter saves the provider's
+retry delay in seconds across restarts. Local deadlines and the access
+grace period can expire while Linear requests are blocked.
 
 ### When automatic recovery cannot decide
 
