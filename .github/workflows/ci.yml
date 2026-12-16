@@ -19,3 +19,36 @@ jobs:
       MARGOT_APP_KEY: ${{ secrets.MARGOT_APP_KEY }}
       MARGOT_JEV_KEY: ${{ secrets.MARGOT_JEV_KEY }}
       MARGOT_ANTHROPIC_TOKEN: ${{ secrets.MARGOT_ANTHROPIC_TOKEN }}
+
+  package:
+    name: Package Validation
+    needs: checks
+    if: needs.checks.outputs.classification != 'mechanical' && needs.checks.outputs.classification != 'documentation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: hermes-plus-package-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Require the classified PR head
+        env:
+          CLASSIFICATION: ${{ needs.checks.outputs.classification }}
+          HEAD_SHA: ${{ needs.checks.outputs.head_sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { CLASSIFICATION, HEAD_SHA, EVENT_HEAD, ACTIONS_CACHE_MODE } = process.env;
+            if (CLASSIFICATION !== 'functional' || HEAD_SHA !== EVENT_HEAD ||
+                !/^[0-9a-f]{40}$/.test(HEAD_SHA ?? '') ||
+                !['read', 'none'].includes(ACTIONS_CACHE_MODE)) {
+              core.setFailed('Expected a functional PR, matching authenticated head, and read-only or disabled cache access.');
+            }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.checks.outputs.head_sha }}
+          persist-credentials: false
+      - name: Install the committed plugin archive in an isolated Hermes profile
+        run: make consumer

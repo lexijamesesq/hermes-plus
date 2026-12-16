@@ -1,68 +1,37 @@
 # hermes-plus
 
-Independent Python plugins for Hermes Agent. The first plugin connects a self-hosted agent to Linear issue conversations.
-
-## Development status
-
-The [Linear pilot](plugins/linear/README.md) connects a scheduled finding
-to one issue, one authorized reply and a predefined public outcome. It is an
-experimental integration. Use a disposable Hermes profile and a test issue.
-
-Run the focused tests from the repository root with Python 3.14, SQLite and
-`aiohttp` 3.14.5, as supplied by the Hermes Agent v1.0.2 Linux image.
-
-```sh
-PYTHONPATH=plugins python -m unittest discover -s tests -v
-```
-
-## Activity receipts
-
-A consumer verifies workspace, app, session and sender before calling
-`Receipts.dispatch`. Use one private directory per Hermes profile on a local
-POSIX filesystem with working advisory locks. All consumers must share this
-directory. Run the synchronous callbacks outside the gateway event loop.
-
-The store takes a nonblocking file lock per activity, commits a SQLite receipt
-before dispatch and holds the lock through the callback. A competing caller
-leaves the current owner alone. A process exit releases the lock. The
-`unresolved()` snapshot excludes live owners during inspection. Always go
-through `dispatch` again to check ownership and reconcile.
-
-The reconciliation callback runs under the lock. Return `Evidence.COMPLETED`
-for a verified outcome or `Evidence.NEVER_SENT` only with positive proof the
-receiver never accepted the work. Only the latter allows one new attempt.
-Return `Evidence.UNKNOWN` for timeouts, queued work or uncertainty. An exception
-leaves the receipt pending. A lock alone says nothing about external work.
-
-The store retains IDs and one empty lock file per activity. It stores no
-prompt text. Keep the lock files in place while any consumer can run.
-The [Hermes adapter](plugins/linear/adapter.py) uses these receipts for
-answer delivery. Automatic retention limits remain open.
+Independent Python plugins for self-hosted [Hermes Agent](https://hermesagent.com/).
+Hermes runs the agent. Each plugin adds one capability through the gateway.
+Pick the plugins you need and keep your own credentials, roles and deployment.
 
 ## Linear sessions
 
-The client uses a caller-owned HTTP session. Supply a current Linear agent
-access token for each operation. Use a trusted issue ID when opening a session.
-Check the app identity and the intended issue before publishing. Use only
-explicit public summaries and questions. A text field cannot distinguish
-private material from public material.
+**Experimental. No supported release yet.** Use the offline demo before
+considering any live integration. The [Linear pilot](plugins/linear/README.md)
+can ask one question on a configured issue, route the authorized answer into
+a private Hermes turn and publish a preapproved result. Ordinary model output
+stays local. The result records the agent’s own confirmation.
 
-Read an existing conversation with the workspace ID, app user ID, session
-ID, issue UUID and authorized human ID from a trusted binding. The client
-checks each page against those IDs, ignores other senders and returns
-prompts in chronological order from the latest authorized Stop onward.
-Handle Stop before dispatching newer work. A read does not cancel a running
-operation. Deduplicate activities across reads through the receipt store.
+Human delegation, unattended token renewal and continuity across messaging
+platforms remain outside the pilot. No hosted agent or paid Linear account
+is needed to run the tests.
 
-The [Linear session activities schema](https://github.com/linear/linear/blob/b797096f0d5a3a53c88e6203da9b657542e9d776/packages/sdk/src/schema.graphql#L631-L638)
-specifies newest first when using `first`. The client requests creation order
-and checks timestamps within and across pages before trusting a cutoff.
+## Try the consumer path
 
-After reconciling all returned work, persist the newest processed prompt ID
-for that exact binding and pass it as `reconciled` on the next poll. Never
-advance past unresolved work. A default read covers up to 20 pages of 25
-prompts. If that limit is exceeded, the client raises an error without
-returning partial work. A caller can explicitly raise `page_limit` for recovery
-after checking the available API budget. Keep the previous checkpoint until
-recovery succeeds. The client never retries mutations automatically.
-Reconcile uncertain writes against Linear before considering another attempt.
+From a Git checkout, use Make and a Linux Docker engine. The first run fetches
+the pinned Hermes image. The test container runs offline without credentials.
+
+```sh
+make consumer
+```
+
+This builds `dist/linear.tar.gz` from **committed HEAD**, extracts it into a
+fresh profile and exercises the gateway with a simulated model and Linear
+server. Only the archive and test driver are mounted. A zero exit means the
+gateway processed a reply and the simulated issue received one outcome.
+
+Use `make verify` to test changes in your working tree. See the
+[contributor guide](CONTRIBUTING.md), [architecture](ARCHITECTURE.md),
+[Linear design](plugins/linear/DESIGN.md) and [security policy](SECURITY.md).
+
+Released under the [MIT license](LICENSE).

@@ -8,18 +8,13 @@ never forwards ordinary model output, tool results or pairing notices.
 
 ## Try it in isolation
 
-Use Hermes Agent v1.0.2 on Linux with Python 3.14, SQLite and aiohttp 3.14.5.
-From the repository root, run the installed tests in a disposable container.
-The test driver copies the plugin into temporary profiles, uses loopback HTTP
-and substitutes a model response. It needs no credentials or external network.
-
-```sh
-docker run --rm --network none -v "$PWD:/work:ro" -w /work \
-  -e PYTHONPATH=/opt/hermes -e PYTHONDONTWRITEBYTECODE=1 \
-  --entrypoint python \
-  nousresearch/hermes-agent:v1.0.2@sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a \
-  tests/installed.py
-```
+The development target is Hermes Agent v1.0.2 on Linux with Python 3.14,
+SQLite and aiohttp 3.14.5. There is no qualified live release. From the
+repository root, run `make installed` with a Linux Docker engine. The driver
+copies the working plugin into temporary profiles, uses loopback HTTP and
+substitutes a model response. It needs no credentials or external network
+after the image download. Run `make consumer` for the committed archive.
+See the [design and recovery notes](DESIGN.md).
 
 ## Configure a test profile
 
