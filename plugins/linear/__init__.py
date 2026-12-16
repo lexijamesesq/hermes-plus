@@ -1,0 +1,113 @@
+"""Native Hermes tools for one preconfigured issue conversation."""
+
+import hashlib
+import json
+import time
+
+PLATFORM = "linearsessions"
+
+
+def settings(ctx):
+    config = {
+        k: ctx.get_config(k)
+        for k in (
+            "workspace",
+            "app",
+            "operator",
+            "issue",
+            "plan",
+            "question",
+            "outcome",
+        )
+    }
+    if not all(isinstance(value, str) and value.strip() for value in config.values()):
+        raise ValueError("Linear sessions require complete, nonempty settings")
+    return config
+
+
+def binding(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def register(ctx):
+    from gateway.platforms._shared import get_scoped_secret
+    from gateway.session_context import bound_session_env
+
+    def factory(config):
+        from .adapter import Sessions
+
+        return Sessions(config, ctx.state, lambda: settings(ctx))
+
+    ctx.register_platform(
+        name=PLATFORM,
+        label="Linear sessions",
+        adapter_factory=factory,
+        check_fn=lambda: True,
+        allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
+        required_env=["LINEAR_AGENT_TOKEN"],
+        is_connected=lambda config: bool(get_scoped_secret("LINEAR_AGENT_TOKEN")),
+    )
+
+    def request():
+        if bound_session_env("HERMES_CRON_SESSION") != "1":
+            return False
+        key = binding(settings(ctx))
+        if ctx.state.get("run") or ctx.state.get("request"):
+            return False
+        ctx.state.set("request", {"binding": key, "deadline": time.time() + 86400})
+        return True
+
+    def confirm():
+        run = ctx.state.get("run") or {}
+        config = settings(ctx)
+        if (
+            run.get("phase") != "working"
+            or run.get("binding") != binding(config)
+            or time.time() >= run["deadline"]
+        ):
+            return False
+        required = {
+            "PLATFORM": PLATFORM,
+            "CHAT_ID": run["session"],
+            "USER_ID": config["operator"],
+            "MESSAGE_ID": run["prompt"],
+        }
+        if any(
+            bound_session_env("HERMES_SESSION_" + k) != v for k, v in required.items()
+        ):
+            return False
+        ctx.state.set("confirmation", run)
+        return True
+
+    def tool(name, description, operation, platform):
+        def handler(args, **kwargs):
+            return json.dumps({"accepted": args == {} and operation()})
+
+        ctx.register_tool(
+            name=name,
+            toolset="linear-start" if platform == "cron" else "linear-confirm",
+            default_platforms=[platform],
+            schema={
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+            handler=handler,
+        )
+
+    tool(
+        "linear_session_start",
+        "Request the configured Linear question after a scheduled finding. Acceptance means queued locally.",
+        request,
+        "cron",
+    )
+    tool(
+        "linear_session_confirm",
+        "Only after verifying the configured outcome, request publication of that exact statement to the originating Linear chat.",
+        confirm,
+        PLATFORM,
+    )

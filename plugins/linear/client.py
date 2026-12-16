@@ -6,6 +6,13 @@ from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+VERIFY = """
+query Verify($issue: String!) {
+  viewer { id app active organization { id } }
+  issue(id: $issue) { id archivedAt }
+}
+"""
+
 START = """
 mutation Start($input: AgentSessionCreateOnIssue!) {
   agentSessionCreateOnIssue(input: $input) { success agentSession { id } }
@@ -75,12 +82,32 @@ class Linear:
         if not isinstance(payload, dict) or payload.get("errors"):
             raise ProtocolError("Linear returned an invalid or partial response")
         data = payload.get("data")
+        if field is None and isinstance(data, dict):
+            return data
         result = data.get(field) if isinstance(data, dict) else None
         if not isinstance(result, dict) or (
             field != "agentSession" and result.get("success") is not True
         ):
             raise ProtocolError("Linear did not confirm the operation")
         return result
+
+    async def verify(self, token: str, workspace: str, app: str, issue: str) -> bool:
+        data = await self._request(token, VERIFY, {"issue": issue}, None)
+        try:
+            viewer = data["viewer"]
+            target = data["issue"]
+            ids = (viewer["organization"]["id"], viewer["id"], target["id"])
+            flags = (viewer["app"], viewer["active"])
+            archived = target["archivedAt"]
+        except (KeyError, TypeError):
+            raise ProtocolError("Incomplete verification response") from None
+        if (
+            not all(isinstance(value, str) and value.strip() for value in ids)
+            or not all(type(value) is bool for value in flags)
+            or (archived is not None and not isinstance(archived, str))
+        ):
+            raise ProtocolError("Invalid verification response")
+        return ids == (workspace, app, issue) and all(flags) and archived is None
 
     async def start(self, token: str, issue: str) -> str:
         result = await self._request(
