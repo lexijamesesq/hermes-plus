@@ -5,7 +5,7 @@ default_stages: [pre-commit]
 
 repos:
   - repo: https://github.com/lexijamesesq/dotty
-    rev: v2026.12.14
+    rev: v2026.12.16
     hooks:
       - id: gitleaks-staged
         stages: [pre-commit]
