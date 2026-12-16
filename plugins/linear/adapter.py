@@ -297,10 +297,12 @@ class Sessions(BasePlatformAdapter):
         key = Activity(cfg["workspace"], cfg["app"], sid, prompt.id)
         ledger = await asyncio.to_thread(Receipts, self.store.data_dir)
 
+        if run["phase"] == "working" and key not in await asyncio.to_thread(
+            ledger.unresolved
+        ):
+            await self.hold(run)
+            return
         if repairing:
-            if key not in await asyncio.to_thread(ledger.unresolved):
-                await self.hold(run)
-                return
             self.store.set("run", run)
 
         if run["phase"] == "waiting":

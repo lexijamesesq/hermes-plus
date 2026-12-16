@@ -464,16 +464,17 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 return
             if case != "gateway":
                 assert tool("confirm", **source)
-            if case in {"recover-missing", "recover-settled"}:
+            if case.startswith(("recover-missing", "recover-settled")):
                 saved = adapter.store.get("run")
-                if case == "recover-settled":
+                if case.startswith("recover-settled"):
                     await adapter.poll()
                     assert json.dumps(records).count("Sample verified.") == 1
                 await adapter.disconnect()
-                if case == "recover-missing":
+                if case.startswith("recover-missing"):
                     ledger = adapter.store.data_dir / "receipts.sqlite3"
                     ledger.rename(ledger.with_suffix(".missing"))
-                del saved["fingerprint"]
+                if not case.endswith("-intact"):
+                    del saved["fingerprint"]
                 adapter.store.set("run", saved)
                 before = len(records)
                 fresh = make()
@@ -563,6 +564,8 @@ if __name__ == "__main__":
         "recover-confirmed",
         "recover-missing",
         "recover-settled",
+        "recover-missing-intact",
+        "recover-settled-intact",
         "recover-edited",
         "recover-stop",
         "incomplete",
