@@ -9,15 +9,15 @@ breaking changes and changes to supported versions with the maintainer first.
 
 Use Git 2.39 or newer, Make and a Docker engine running Linux containers. On macOS with
 OrbStack, select it for this shell with `export DOCKER_CONTEXT=orbstack`.
-The Makefile pins the development image by digest. The first pull needs a
-network connection. Tests run with networking disabled except for loopback.
+The Makefile pins the development image by digest. The first pull and the checker build need network access. Tests run with networking disabled except for loopback.
 Use only synthetic identities and disposable profiles.
 
 | Command | What it proves |
 | --- | --- |
 | `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
-| `make verify` | Both local suites pass. |
+| `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
+| `make verify` | Both local suites and strict type checking pass. |
 | `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
 | `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
 
@@ -25,6 +25,20 @@ Use the standard library’s `unittest` for focused behavior and isolated
 processes for Hermes scenarios that share global registries. Keep external
 services at the HTTP boundary. Exercise real gateway and storage interfaces.
 Reserve live checks for a disposable, separately authorized environment.
+
+The [checker image](checks/Dockerfile) adds only development tools to the
+pinned host. The installed consumer runs in the original image. Mypy reads
+imported interfaces and reports errors in our own modules. It has no blanket
+import exemptions. The checker runs offline with read-only source mounts.
+
+To update the checker, review the version range and regenerate the hashed
+lock with uv. Choose a cutoff date that satisfies the base image’s package
+age policy. Review the lock diff and run `make verify`.
+
+```sh
+uv pip compile --python-version 3.14 --universal --generate-hashes --no-header \
+  --upgrade --exclude-newer 2026-12-12 checks/requirements.in -o checks/requirements.txt
+```
 
 ## Before opening a pull request
 
@@ -58,7 +72,7 @@ workflow accepts same-repository heads. Report vulnerabilities
 ## Hosted checks
 
 The shared workflow owns scanning, classification and PR review. Functional
-changes also run Package Validation against its authenticated head in an
+changes also run Package Validation, including the type check, against its authenticated head in an
 isolated read-only job. Mechanical and documentation changes skip that job.
 The local suites remain the developer’s responsibility. Hosted review is
 the final check after independent validation.

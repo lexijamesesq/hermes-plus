@@ -6,17 +6,33 @@ import os
 import shutil
 import tarfile
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+if TYPE_CHECKING:
+    from linear.adapter import Sessions
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+
+
+class InitializeAuthority(Protocol):
+    """The pinned gateway exposes this async entry point without annotations."""
+
+    async def __call__(
+        self, runner: "GatewayRunner", *, profile_id: str, instance_id: str
+    ) -> object: ...
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def run(home, case, *, archive: Path | None = None):
+async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
     os.environ.update(
         HERMES_HOME=str(home),
         LINEARSESSIONS_ALLOWED_USERS="operator",
@@ -28,7 +44,7 @@ async def run(home, case, *, archive: Path | None = None):
         with tarfile.open(archive, "r:gz") as package:
             package.extractall(home, filter="data")
         assert (home / "plugins/linear/LICENSE").stat().st_size > 0
-    config = {
+    config: dict[str, Any] = {
         "plugins": {
             "enabled": ["linear"],
             "entries": {
@@ -55,23 +71,38 @@ async def run(home, case, *, archive: Path | None = None):
 
     discover_plugins()
 
-    def tool(name, **context):
-        tokens = set_session_vars(**context)
+    def accepted(result: object) -> bool:
+        assert isinstance(result, str)
+        value = json.loads(result)["accepted"]
+        assert isinstance(value, bool)
+        return value
+
+    def tool(
+        name: str,
+        *,
+        platform: str,
+        chat_id: str = "",
+        user_id: str = "",
+        message_id: str = "",
+    ) -> bool:
+        tokens = set_session_vars(
+            platform=platform, chat_id=chat_id, user_id=user_id, message_id=message_id
+        )
         try:
             result = registry.dispatch("linear_session_" + name, {})
-            return json.loads(result)["accepted"]
+            return accepted(result)
         finally:
             clear_session_vars(tokens)
 
-    records = []
-    prompts = []
+    records: list[dict[str, Any]] = []
+    prompts: list[dict[str, Any]] = []
     archived = False
 
-    async def service(request):
+    async def service(request: web.Request) -> web.Response:
         body = await request.json()
         records.append(body)
         query = body["query"]
-        owner = {
+        owner: dict[str, Any] = {
             "id": "app",
             "organization": {"id": "workspace"},
             "app": True,
@@ -81,6 +112,7 @@ async def run(home, case, *, archive: Path | None = None):
             owner["id"] = "other"
         if case == "wrong-workspace":
             owner["organization"]["id"] = "other"
+        data: dict[str, object]
         if "viewer" in query:
             if (case == "incomplete" and len(records) == 1) or request.headers.get(
                 "Authorization"
@@ -131,7 +163,7 @@ async def run(home, case, *, archive: Path | None = None):
             }
         return web.json_response({"data": data})
 
-    def prompt(key, stop=False):
+    def prompt(key: str, stop: bool = False) -> dict[str, Any]:
         return {
             "id": key,
             "user": {"id": "operator", "active": True, "app": False},
@@ -148,27 +180,28 @@ async def run(home, case, *, archive: Path | None = None):
     original = aiohttp.ClientSession.post
     async with TestServer(app) as server:
 
-        def post(client, url, **kwargs):
+        def post(client: aiohttp.ClientSession, url: str, **kwargs: Any) -> Any:
             assert url == "https://api.linear.app/graphql"
             return original(client, server.make_url("/graphql"), **kwargs)
 
-        with patch.object(aiohttp.ClientSession, "post", post):
+        with patch.object(aiohttp.ClientSession, "post", post), ExitStack() as patches:
 
-            def make():
+            def make() -> "Sessions":
                 adapter = platform_registry.create_adapter(
                     "linearsessions",
                     PlatformConfig(enabled=True, typing_indicator=False),
                 )
                 assert adapter is not None
                 adapter.set_message_handler(handler)
-                return adapter
+                # The gateway imports the installed plugin under its own namespace.
+                return cast("Sessions", adapter)
 
-            delivered = []
+            delivered: list[MessageEvent | dict[str, object]] = []
             cancelled = asyncio.Event()
 
             blocked = case.startswith("active-")
 
-            async def handler(event):
+            async def handler(event: "MessageEvent") -> str:
                 delivered.append(event)
                 if blocked:
                     try:
@@ -182,13 +215,11 @@ async def run(home, case, *, archive: Path | None = None):
             assert not tool("start", platform="slack"), "unexpected non-scheduled start"
             from cron.scheduler import _CronRunScope
 
-            def schedule():
+            def schedule() -> bool:
                 scope = _CronRunScope({}, "lab", "finding")
                 scope.enter()
                 try:
-                    return json.loads(registry.dispatch("linear_session_start", {}))[
-                        "accepted"
-                    ]
+                    return accepted(registry.dispatch("linear_session_start", {}))
                 finally:
                     scope.exit()
 
@@ -247,20 +278,19 @@ async def run(home, case, *, archive: Path | None = None):
                 from gateway.session_results import execution_result
 
                 runner = GatewayRunner(GatewayConfig())
-                adapter.gateway_runner = runner
+                patches.enter_context(patch.object(adapter, "gateway_runner", runner))
                 runner.adapters = {adapter.platform: adapter}
-                await initialize_session_authority(
-                    runner, profile_id=str(home), instance_id="test"
-                )
+                initialize: InitializeAuthority = initialize_session_authority
+                await initialize(runner, profile_id=str(home), instance_id="test")
                 runner._wire_adapter_handlers(adapter)
                 runner._gateway_loop = asyncio.get_running_loop()
                 runner._running = True
 
-                async def turn(**kwargs):
+                async def turn(**kwargs: object) -> dict[str, object]:
                     result = await asyncio.to_thread(
                         registry.dispatch, "linear_session_confirm", {}
                     )
-                    assert json.loads(result)["accepted"]
+                    assert accepted(result)
                     delivered.append(kwargs)
                     captured = execution_result.get()
                     if captured is not None:
@@ -270,7 +300,7 @@ async def run(home, case, *, archive: Path | None = None):
                         }
                     return {"final_response": "PRIVATE_MODEL_OUTPUT", "messages": []}
 
-                runner._run_agent = turn
+                patches.enter_context(patch.object(runner, "_run_agent", turn))
             if case == "wrong-operator":
                 other = prompt("untrusted")
                 other["user"]["id"] = "other"
@@ -327,6 +357,7 @@ async def run(home, case, *, archive: Path | None = None):
             assert len(delivered) == 1
             event = delivered[0]
             if case != "gateway":
+                assert not isinstance(event, dict)
                 assert (
                     event.text == "PRIVATE_ANSWER" and not event.allow_gateway_control
                 )
@@ -338,6 +369,21 @@ async def run(home, case, *, archive: Path | None = None):
             )
             for field in source:
                 assert not tool("confirm", **{**source, field: "unbound"})
+            if case in {"broken-state", "active-broken-state"}:
+                # Simulate a partial record after an interrupted state update.
+                saved = adapter.store.get("run")
+                del saved["fingerprint"]
+                adapter.store.set("run", saved)
+                assert not tool("confirm", **source), (
+                    "Incomplete turn accepted confirmation"
+                )
+                if blocked:
+                    before = len(records)
+                    await adapter.poll()
+                    await asyncio.wait_for(cancelled.wait(), timeout=3)
+                    assert len(records) == before
+                await adapter.disconnect()
+                return
             if case == "timeout":
                 await adapter.disconnect()
                 before = len(records)
@@ -437,6 +483,8 @@ if __name__ == "__main__":
 
     cases = (
         "expired-request",
+        "broken-state",
+        "active-broken-state",
         "incomplete",
         "timeout",
         "drift",

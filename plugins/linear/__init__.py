@@ -3,11 +3,20 @@
 import hashlib
 import json
 import time
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from .state import valid_record
+
+if TYPE_CHECKING:
+    from gateway.config import PlatformConfig
+    from hermes_cli.plugins_context import PluginContext
+    from .adapter import Sessions
 
 PLATFORM = "linearsessions"
 
 
-def settings(ctx):
+def settings(ctx: "PluginContext") -> dict[str, str]:
     config = {
         k: ctx.get_config(k)
         for k in (
@@ -25,15 +34,15 @@ def settings(ctx):
     return config
 
 
-def binding(config):
+def binding(config: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
-def register(ctx):
+def register(ctx: "PluginContext") -> None:
     from gateway.platforms._shared import get_scoped_secret
     from gateway.session_context import bound_session_env
 
-    def factory(config):
+    def factory(config: "PlatformConfig") -> "Sessions":
         from .adapter import Sessions
 
         return Sessions(config, ctx.state, lambda: settings(ctx))
@@ -48,7 +57,7 @@ def register(ctx):
         is_connected=lambda config: bool(get_scoped_secret("LINEAR_AGENT_TOKEN")),
     )
 
-    def request():
+    def request() -> bool:
         if bound_session_env("HERMES_CRON_SESSION") != "1":
             return False
         key = binding(settings(ctx))
@@ -57,11 +66,12 @@ def register(ctx):
         ctx.state.set("request", {"binding": key, "deadline": time.time() + 86400})
         return True
 
-    def confirm():
+    def confirm() -> bool:
         run = ctx.state.get("run") or {}
         config = settings(ctx)
         if (
-            run.get("phase") != "working"
+            not valid_record(run)
+            or run.get("phase") != "working"
             or run.get("binding") != binding(config)
             or time.time() >= run["deadline"]
         ):
@@ -79,8 +89,10 @@ def register(ctx):
         ctx.state.set("confirmation", run)
         return True
 
-    def tool(name, description, operation, platform):
-        def handler(args, **kwargs):
+    def tool(
+        name: str, description: str, operation: Callable[[], bool], platform: str
+    ) -> None:
+        def handler(args: object, **kwargs: object) -> str:
             return json.dumps({"accepted": args == {} and operation()})
 
         ctx.register_tool(

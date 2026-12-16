@@ -52,3 +52,5 @@ jobs:
           persist-credentials: false
       - name: Install the committed plugin archive in an isolated Hermes profile
         run: make consumer
+      - name: Check plugin and test types against the pinned Hermes interfaces
+        run: make typecheck
