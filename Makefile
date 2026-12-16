@@ -1,4 +1,9 @@
 HERMES := nousresearch/hermes-agent:v1.0.2@sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a
+# Hosted runners can exhaust Docker Hub authentication limits.
+ifeq ($(GITHUB_ACTIONS),true)
+HERMES := mirror.gcr.io/$(HERMES)
+endif
+
 RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
 	--mount "type=bind,source=$(CURDIR)/tests,target=/work/tests,readonly" \
 	--workdir /work --env PYTHONDONTWRITEBYTECODE=1 --entrypoint python
