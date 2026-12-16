@@ -369,15 +369,38 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             )
             for field in source:
                 assert not tool("confirm", **{**source, field: "unbound"})
-            if case in {"broken-state", "active-broken-state"}:
+            if (
+                case == "broken-state"
+                or case.startswith("active-broken-")
+                or case == "lost-run"
+            ):
                 # Simulate a partial record after an interrupted state update.
                 saved = adapter.store.get("run")
-                del saved["fingerprint"]
-                adapter.store.set("run", saved)
+                field = case.split("-")[-1]
+                if case == "lost-run":
+                    adapter.store.set("run", None)
+                    await adapter.disconnect()
+                    before = len(records)
+                    await make().poll()
+                    assert len(records) == before, (
+                        "Lost run replayed a consumed request"
+                    )
+                    return
+                if field == "null":
+                    adapter.store.set("run", None)
+                else:
+                    del saved["fingerprint" if field == "state" else field]
+                    adapter.store.set("run", saved)
                 assert not tool("confirm", **source), (
                     "Incomplete turn accepted confirmation"
                 )
-                if blocked:
+                if case == "active-broken-state":
+                    await adapter.poll()
+                    assert not cancelled.is_set() and len(delivered) == 1
+                    prompts.insert(0, prompt("stop", True))
+                    await adapter.poll()
+                    await asyncio.wait_for(cancelled.wait(), timeout=3)
+                elif blocked:
                     before = len(records)
                     await adapter.poll()
                     await asyncio.wait_for(cancelled.wait(), timeout=3)
@@ -434,6 +457,16 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 return
             if case != "gateway":
                 assert tool("confirm", **source)
+            if case in {"recover-confirmed", "recover-edited", "recover-stop"}:
+                await adapter.disconnect()
+                saved = adapter.store.get("run")
+                del saved["fingerprint"]
+                adapter.store.set("run", saved)
+                if case == "recover-edited":
+                    prompts[0]["content"]["body"] = "PRIVATE_EDIT"
+                if case == "recover-stop":
+                    prompts.insert(0, prompt("stop", True))
+                adapter = make()
             if case == "valid-rotation":
                 os.environ["LINEAR_AGENT_TOKEN"] = "rotated"
                 before = len(records)
@@ -468,11 +501,22 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             await adapter.poll()
             await adapter.poll()
             await adapter.disconnect()
+            assert len(delivered) == 1, "Recovery repeated the original turn"
             outgoing = json.dumps(records)
             assert "PRIVATE_" not in outgoing
             assert outgoing.count("Which sample?") == 1
             assert outgoing.count("Sample verified.") == (
-                0 if case in {"stop", "extra", "late-stop", "edited"} else 1
+                0
+                if case
+                in {
+                    "stop",
+                    "extra",
+                    "late-stop",
+                    "edited",
+                    "recover-edited",
+                    "recover-stop",
+                }
+                else 1
             )
             assert outgoing.count("agentSessionCreateOnIssue") == 1
 
@@ -485,6 +529,14 @@ if __name__ == "__main__":
         "expired-request",
         "broken-state",
         "active-broken-state",
+        "active-broken-session",
+        "active-broken-prompt",
+        "active-broken-phase",
+        "active-broken-null",
+        "lost-run",
+        "recover-confirmed",
+        "recover-edited",
+        "recover-stop",
         "incomplete",
         "timeout",
         "drift",

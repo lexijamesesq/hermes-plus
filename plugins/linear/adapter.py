@@ -40,6 +40,7 @@ class Sessions(BasePlatformAdapter):
         self.settings = settings()
         self.key = binding(self.settings)
         self._verified_digest: bytes | None = None
+        self._admitted: tuple[str, Record] | None = None
         self.listener: asyncio.Task[None] | None = None
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -85,7 +86,8 @@ class Sessions(BasePlatformAdapter):
                     "linear_poll", "Local session failure", retryable=False
                 )
                 return
-            run = self.store.get("run")
+            stored = self.store.get("run")
+            run = self.recovery_record(stored) or stored
             if run is not None and (
                 not valid_record(run) or run.get("phase") not in ("waiting", "working")
             ):
@@ -98,22 +100,27 @@ class Sessions(BasePlatformAdapter):
     async def hold(self, run: Mapping[str, object], *, stopped: bool = False) -> None:
         """Withdraw confirmation authority before cancelling a local turn."""
         self.store.set("run", dict(run, phase="stopped" if stopped else "needs_review"))
-        if run.get("phase") == "working":
-            sid, prompt = run.get("session"), run.get("prompt")
-            if (
-                not isinstance(sid, str)
-                or not sid.strip()
-                or not isinstance(prompt, str)
-                or not prompt.strip()
-            ):
-                raise ValueError("Invalid local Linear turn identity")
-            source = self.build_source(
-                chat_id=sid,
-                chat_type="dm",
-                user_id=self.settings["operator"],
-                message_id=prompt,
-            )
-            await self.cancel_session_processing(build_session_key(source))
+        if self._admitted is not None:
+            key, _ = self._admitted
+            await self.cancel_session_processing(key)
+            self._admitted = None
+
+    def recovery_record(self, damaged: object) -> Record | None:
+        """Only reconstruct a missing hash from evidence recorded before the loss."""
+        if (
+            not isinstance(damaged, dict)
+            or damaged.get("phase") != "working"
+            or "fingerprint" in damaged
+        ):
+            return None
+        original: object = (
+            self._admitted[1] if self._admitted else self.store.get("confirmation")
+        )
+        if not valid_record(original) or original.get("phase") != "working":
+            return None
+        if damaged != {k: v for k, v in original.items() if k != "fingerprint"}:
+            return None
+        return original
 
     async def still_valid(self, run: Record) -> bool:
         try:
@@ -133,50 +140,61 @@ class Sessions(BasePlatformAdapter):
         return True
 
     async def poll(self) -> None:
-        request: object = self.store.get("request")
-        if request is None and self.store.get("run") is None:
-            return
         with (self.store.data_dir / "session.lock").open("ab") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            run: object = self.store.get("run")
-            if isinstance(run, dict) and run.get("phase") in (
-                "opening",
-                "planning",
-                "asking",
-                "finishing",
-                "needs_review",
-                "stopped",
-                "done",
-                "refused",
-            ):
+            request: object = self.store.get("request")
+            saved: object = self.store.get("run")
+            if self._admitted is None and request is None and saved is None:
                 return
             if (
-                not valid_record(request)
-                or "phase" in request
-                or (
-                    run is not None
-                    and (
-                        not valid_record(run)
-                        or run.get("phase") not in ("waiting", "working")
-                    )
+                self._admitted is None
+                and isinstance(saved, dict)
+                and saved.get("phase")
+                in (
+                    "opening",
+                    "planning",
+                    "asking",
+                    "finishing",
+                    "needs_review",
+                    "stopped",
+                    "done",
+                    "refused",
                 )
             ):
-                if isinstance(run, dict):
-                    await self.hold(run)
-                else:
-                    self.store.set("run", {"phase": "needs_review"})
+                return
+
+            repair = self.recovery_record(saved)
+            candidate: object = repair or saved
+            if self._admitted is not None and candidate != self._admitted[1]:
+                # Cancel by the trusted handoff key even when disk identity is lost.
+                await self.hold(self._admitted[1])
+                return
+            if candidate is None and valid_record(request) and "phase" not in request:
+                pending = request
+            elif valid_record(candidate) and candidate.get("phase") in (
+                "waiting",
+                "working",
+            ):
+                pending = candidate
+                # Upgrade an in-progress pilot whose original request was retained.
+                if request != "consumed":
+                    self.store.set("request", "consumed")
+            else:
+                await self.hold(saved if isinstance(saved, dict) else {})
                 log.error("Invalid Linear session record. Reconcile before restarting.")
                 return
-            if not await self.still_valid(run or request):
+            if not await self.still_valid(pending):
                 return
+            if repair is not None:
+                self._verified_digest = None
             token = get_scoped_secret("LINEAR_AGENT_TOKEN")
             if not isinstance(token, str) or not token.strip():
                 self._verified_digest = None
-                if run and run["phase"] == "working":
-                    await self.hold(run)
+                if pending.get("phase") == "working":
+                    await self.hold(pending)
                     log.warning(
                         "Linear credential lost during work. Reconcile before restarting."
                     )
@@ -192,22 +210,24 @@ class Sessions(BasePlatformAdapter):
                             token, cfg["workspace"], cfg["app"], cfg["issue"]
                         )
                     except ProtocolError:
-                        if run and run["phase"] == "working":
-                            await self.hold(run)
+                        if self._admitted is not None:
+                            await self.hold(pending)
                         raise
                     if not verified:
-                        await self.hold(run or request)
+                        await self.hold(pending)
                         log.error(
                             "Linear actor or issue mismatch. Reconcile before restarting."
                         )
                         return
                     self._verified_digest = digest
-                    if not await self.still_valid(run or request):
+                    if not await self.still_valid(pending):
                         return
-                if run is None:
-                    await self.start_conversation(api, token, request)
+                if "phase" not in pending:
+                    await self.start_conversation(api, token, pending)
                 else:
-                    await self.read_conversation(api, token, run)
+                    await self.read_conversation(
+                        api, token, pending, repairing=repair is not None
+                    )
 
     async def start_conversation(
         self, api: Linear, token: str, request: Record
@@ -216,6 +236,7 @@ class Sessions(BasePlatformAdapter):
         # Persist intent before each remote effect. A lost response requires inspection.
         run: Record = {**request, "phase": "opening"}
         self.store.set("run", run)
+        self.store.set("request", "consumed")
         sid = await api.start(token, cfg["issue"])
         run["session"] = sid
         run["phase"] = "planning"
@@ -240,7 +261,9 @@ class Sessions(BasePlatformAdapter):
             actor=cfg["operator"],
         )
 
-    async def read_conversation(self, api: Linear, token: str, run: Record) -> None:
+    async def read_conversation(
+        self, api: Linear, token: str, run: Record, *, repairing: bool
+    ) -> None:
         cfg = self.settings
         sid = run["session"]
         prompts = await self.prompts(api, token, sid)
@@ -266,6 +289,12 @@ class Sessions(BasePlatformAdapter):
         key = Activity(cfg["workspace"], cfg["app"], sid, prompt.id)
         ledger = await asyncio.to_thread(Receipts, self.store.data_dir)
 
+        if repairing:
+            if key not in await asyncio.to_thread(ledger.unresolved):
+                await self.hold(run)
+                return
+            self.store.set("run", run)
+
         if run["phase"] == "waiting":
             # The receipt owns admission. The gateway can return before a turn runs.
             def reserve() -> Evidence:
@@ -282,7 +311,8 @@ class Sessions(BasePlatformAdapter):
                 return Evidence.UNKNOWN
 
             await asyncio.to_thread(ledger.dispatch, key, reserve)
-            if self.store.get("run")["phase"] != "working":
+            admitted: object = self.store.get("run")
+            if not valid_record(admitted) or admitted.get("phase") != "working":
                 await self.hold(run)
                 return
             context = (
@@ -296,6 +326,7 @@ class Sessions(BasePlatformAdapter):
                 user_id=cfg["operator"],
                 message_id=prompt.id,
             )
+            self._admitted = (build_session_key(source), admitted)
             await self.handle_message(
                 MessageEvent(
                     text=prompt.body,
@@ -322,6 +353,7 @@ class Sessions(BasePlatformAdapter):
 
             await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
             self.store.set("run", dict(run, phase="done"))
+            self._admitted = None
 
     async def send(
         self,
