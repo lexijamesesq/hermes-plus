@@ -15,13 +15,23 @@ PYTHONPATH=plugins python -m unittest discover -s tests -v
 
 ## Activity receipts
 
-A consumer verifies the workspace, app, session and sender before claiming an
-activity. Each Hermes profile needs its own private data directory. A successful
-claim gives one caller permission to dispatch the activity. Keep database calls
-off the gateway event loop.
+A consumer verifies workspace, app, session and sender before calling
+`Receipts.dispatch`. Use one private directory per Hermes profile on a local
+POSIX filesystem with working advisory locks. All consumers must share this
+directory. Run the synchronous callbacks outside the gateway event loop.
 
-If dispatch fails or a process exits, reconcile unresolved activity IDs against
-the original session and any external effects. Settle a claim only after
-verifying the outcome. A missing acknowledgement alone cannot tell you if an
-action ran. The store retains IDs for replay protection and stores no prompt text.
+The store takes a nonblocking file lock per activity, commits a SQLite receipt
+before dispatch and holds the lock through the callback. A competing caller
+leaves the current owner alone. A process exit releases the lock. The
+`unresolved()` snapshot excludes live owners during inspection. Always go
+through `dispatch` again to check ownership and reconcile.
+
+The reconciliation callback runs under the lock. Return `Evidence.COMPLETED`
+for a verified outcome or `Evidence.NEVER_SENT` only with positive proof the
+receiver never accepted the work. Only the latter allows one new attempt.
+Return `Evidence.UNKNOWN` for timeouts, queued work or uncertainty. An exception
+leaves the receipt pending. A lock alone says nothing about external work.
+
+The store retains IDs and one empty lock file per activity. It stores no
+prompt text. Keep the lock files in place while any consumer can run.
 Retention policy and integration with Hermes remain open.

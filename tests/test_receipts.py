@@ -1,10 +1,12 @@
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-
 from pathlib import Path
+from threading import Barrier, Event
 
-from linear.receipts import Activity, Receipts
+from linear.receipts import Activity, Evidence, Receipts
 
 
 class HandoffTest(unittest.TestCase):
@@ -13,42 +15,79 @@ class HandoffTest(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.directory = Path(home.name)
         self.key = Activity("workspace", "app", "conversation", "prompt")
+        self.first = Receipts(self.directory)
+        self.second = Receipts(self.directory)
 
     def test_redelivery_after_completion_does_not_schedule_another_turn(self):
-        inbox = Receipts(self.directory)
-        self.assertTrue(inbox.claim(self.key))
-        inbox.settle(self.key)
+        self.first.dispatch(self.key, lambda: Evidence.COMPLETED)
         restarted = Receipts(self.directory)
-        self.assertFalse(restarted.claim(self.key))
+        restarted.dispatch(self.key, self.fail, reconcile=self.fail)
         self.assertEqual(restarted.unresolved(), set())
 
-    def test_interrupted_handoff_remains_visible_without_automatic_replay(self):
-        self.assertTrue(Receipts(self.directory).claim(self.key))
+    def test_interrupted_handoff_waits_for_positive_evidence(self):
+        self.first.dispatch(self.key, lambda: Evidence.UNKNOWN)
         restarted = Receipts(self.directory)
+        restarted.dispatch(self.key, self.fail)
+        restarted.dispatch(self.key, self.fail, reconcile=lambda: Evidence.UNKNOWN)
         self.assertEqual(restarted.unresolved(), {self.key})
-        self.assertFalse(restarted.claim(self.key))
-        restarted.settle(self.key)
-        self.assertEqual(Receipts(self.directory).unresolved(), set())
+        restarted.dispatch(self.key, self.fail, reconcile=lambda: Evidence.COMPLETED)
+        self.assertEqual(self.first.unresolved(), set())
+
+    def compete(self, reconcile=None):
+        start = Barrier(2, timeout=5)
+        inside, release = Event(), Event()
+        calls = []
+
+        def send():
+            calls.append("sent")
+            inside.set()
+            self.assertTrue(release.wait(5))
+            return Evidence.COMPLETED
+
+        def attempt(inbox):
+            start.wait()
+            inbox.dispatch(self.key, send, reconcile=reconcile)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [
+                pool.submit(attempt, inbox) for inbox in (self.first, self.second)
+            ]
+            try:
+                self.assertTrue(inside.wait(5))
+                self.assertEqual(self.second.unresolved(), set())
+                self.second.dispatch(self.key, self.fail, reconcile=self.fail)
+            finally:
+                release.set()
+            for worker in workers:
+                worker.result()
+        self.assertEqual(calls, ["sent"])
+        self.assertEqual(self.first.unresolved(), set())
 
     def test_competing_pollers_admit_one_turn(self):
-        first = Receipts(self.directory)
-        second = Receipts(self.directory)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(
-                pool.map(lambda inbox: inbox.claim(self.key), [first, second])
-            )
-        self.assertEqual(sum(results), 1)
+        self.compete()
+
+    def test_proven_absent_dispatch_can_be_retried_by_only_one_worker(self):
+        def fail_before_dispatch():
+            raise ConnectionError
+
+        with self.assertRaises(ConnectionError):
+            self.first.dispatch(self.key, fail_before_dispatch)
+        self.assertEqual(self.second.unresolved(), {self.key})
+        self.compete(reconcile=lambda: Evidence.NEVER_SENT)
 
     def test_independent_work_does_not_collide(self):
-        inbox = Receipts(self.directory)
-        self.assertTrue(inbox.claim(self.key))
+        effects = []
+
+        def send():
+            effects.append(1)
+            return Evidence.COMPLETED
+
+        self.first.dispatch(self.key, send)
         for field in ("workspace", "app", "session", "activity"):
-            self.assertTrue(inbox.claim(self.key._replace(**{field: "other"})))
+            self.first.dispatch(self.key._replace(**{field: "other"}), send)
+        self.assertEqual(len(effects), 5)
 
     def test_crash_after_an_effect_keeps_the_handoff_in_doubt(self):
-        import subprocess
-        import sys
-
         effect = self.directory / "effect"
         worker = """
 from linear.receipts import Activity, Receipts
@@ -56,23 +95,21 @@ import os, sys
 from pathlib import Path
 
 directory = Path(sys.argv[1])
-if Receipts(directory).claim(Activity(*sys.argv[2:])):
+def send():
     with (directory / "effect").open("a") as f:
         f.write("done")
         f.flush()
         os.fsync(f.fileno())
     os._exit(23)
+Receipts(directory).dispatch(Activity(*sys.argv[2:]),send)
 """
         command = [sys.executable, "-c", worker, str(self.directory), *self.key]
-        self.assertEqual(subprocess.run(command).returncode, 23)
-        self.assertEqual(subprocess.run(command).returncode, 0)
+        self.assertEqual(subprocess.run(command, timeout=10).returncode, 23)
+        self.assertEqual(subprocess.run(command, timeout=10).returncode, 0)
         self.assertEqual(effect.read_text(), "done")
         self.assertEqual(Receipts(self.directory).unresolved(), {self.key})
 
-    def test_missing_identity_and_unclaimed_completion_fail_closed(self):
-        inbox = Receipts(self.directory)
+    def test_missing_identity_fails_closed(self):
         with self.assertRaises(ValueError):
-            inbox.claim(self.key._replace(app=" "))
-        with self.assertRaises(KeyError):
-            inbox.settle(self.key)
-        self.assertEqual(inbox.unresolved(), set())
+            self.first.dispatch(self.key._replace(app=" "), self.fail)
+        self.assertEqual(self.first.unresolved(), set())
