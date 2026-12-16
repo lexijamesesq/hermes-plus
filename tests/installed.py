@@ -6,6 +6,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import subprocess
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -54,6 +55,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         "issue": "issue",
                         "app": "app",
                         "operator": "operator",
+                        "recovery_target": "slack:C01234567",
                         "plan": "Verify handoff",
                         "question": "Which sample?",
                         "outcome": "Sample verified.",
@@ -128,7 +130,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
-            if case == "interrupted":
+            if case in {
+                "interrupted",
+                "notice-retry",
+                "notice-timeout",
+                "notice-profile",
+                "notice-offline",
+            }:
                 return web.json_response(
                     {"errors": [{"message": "unknown write outcome"}]}
                 )
@@ -139,6 +147,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
+            status = body["variables"]["input"]["plan"][0]["status"]
+            if (case == "lost-plan" and status == "inProgress") or (
+                case.startswith("lost-completion") and status == "completed"
+            ):
+                return web.json_response({"errors": [{"message": "plan interrupted"}]})
             if (
                 case == "late-stop"
                 and body["variables"]["input"]["plan"][0]["status"] == "completed"
@@ -146,7 +159,76 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 prompts.insert(0, prompt("stop", True))
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
+            if case == "lost-question" and "Which sample?" in json.dumps(body):
+                return web.json_response(
+                    {"errors": [{"message": "lost question response"}]}
+                )
+            if (
+                case.startswith("lost-result") or case == "lost-completion-chain"
+            ) and "Sample verified." in json.dumps(body):
+                return web.json_response({"errors": [{"message": "unknown outcome"}]})
             data = {"agentActivityCreate": {"success": True}}
+        elif "query Readback" in query:
+            if (
+                case == "lost-result-transient"
+                and sum("query Readback" in r["query"] for r in records) == 1
+            ):
+                return web.json_response({"errors": [{"message": "read unavailable"}]})
+            question = body["variables"]["kind"] == "elicitation"
+            data = {
+                "agentSession": {
+                    "id": "chat",
+                    "issue": {"id": "issue"},
+                    "appUser": owner,
+                    "dismissedAt": None,
+                    "archivedAt": None,
+                    "activities": {
+                        "nodes": [
+                            {
+                                "archivedAt": None,
+                                "ephemeral": False,
+                                "signal": "continue"
+                                if case == "lost-result-signal"
+                                else None,
+                                "user": {
+                                    "id": "other"
+                                    if case == "lost-result-foreign"
+                                    else "app"
+                                },
+                                "content": {
+                                    "__typename": "AgentActivityElicitationContent"
+                                    if question
+                                    else "AgentActivityResponseContent",
+                                    "body": "Which sample?"
+                                    if question
+                                    else "Sample verified.",
+                                },
+                            }
+                        ]
+                    },
+                }
+            }
+            reads = sum("query Readback" in r["query"] for r in records)
+            if case == "lost-completion-chain" and reads < 3:
+                return web.json_response({"errors": [{"message": "read unavailable"}]})
+            if case == "lost-plan" or (
+                case.startswith("lost-completion") and reads <= 3
+            ):
+                session = data["agentSession"]
+                assert isinstance(session, dict)
+                session["activities"] = {"nodes": []}
+                session["plan"] = {
+                    "entries": [
+                        {
+                            "content": "Verify handoff",
+                            "status": "inProgress"
+                            if question or case == "lost-completion-stale"
+                            else "completed",
+                        }
+                    ]
+                }
+                if case == "lost-completion-stop":
+                    prompts.insert(0, prompt("stop", True))
         else:
             data = {
                 "agentSession": {
@@ -185,6 +267,34 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             return original(client, server.make_url("/graphql"), **kwargs)
 
         with patch.object(aiohttp.ClientSession, "post", post), ExitStack() as patches:
+            notices: list[str] = []
+            real_run = subprocess.run
+
+            def send(
+                command: list[str], **kwargs: Any
+            ) -> subprocess.CompletedProcess[str]:
+                if command[:2] != ["hermes", "send"]:
+                    return real_run(command, **kwargs)
+                assert command == [
+                    "hermes",
+                    "send",
+                    "--json",
+                    "--to",
+                    "slack:C01234567",
+                ]
+                assert case != "notice-profile", "Routed profile reached the launch CLI"
+                child = kwargs.get("env", os.environ)
+                assert "LINEAR_AGENT_TOKEN" not in child
+                assert child["HERMES_HOME"] == str(home)
+                notices.append(kwargs["input"])
+                if case == "notice-timeout" and len(notices) == 1:
+                    raise subprocess.TimeoutExpired(command, 30)
+                skipped = case == "notice-retry" and len(notices) == 1
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps({"success": True, "skipped": skipped}), ""
+                )
+
+            patches.enter_context(patch.object(subprocess, "run", send))
 
             def make() -> "Sessions":
                 adapter = platform_registry.create_adapter(
@@ -224,6 +334,15 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     scope.exit()
 
             assert await asyncio.to_thread(schedule)
+            if case in {"lost-question", "lost-plan"}:
+                try:
+                    await adapter.poll()
+                except Exception as error:
+                    assert type(error).__name__ == "ProtocolError"
+                else:
+                    raise AssertionError("Expected an ambiguous question")
+                await adapter.disconnect()
+                adapter = make()
             if case == "incomplete":
                 try:
                     await adapter.poll()
@@ -248,13 +367,55 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         await asyncio.sleep(0.01)
                 await adapter.disconnect()
                 return
-            if case == "interrupted":
+            if case in {
+                "interrupted",
+                "notice-retry",
+                "notice-timeout",
+                "notice-profile",
+                "notice-offline",
+            }:
                 try:
                     await adapter.poll()
                 except Exception as error:
                     assert type(error).__name__ == "ProtocolError"
                 await adapter.disconnect()
-                await make().poll()
+                restarted = make()
+                if case == "notice-profile":
+                    from hermes_constants import set_hermes_home_override
+
+                    set_hermes_home_override(str(home / "secondary"))
+                    assert not await restarted.connect()
+                    assert not notices
+                    return
+                if case == "notice-offline":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                    from gateway.config import GatewayConfig
+
+                    gateway = GatewayConfig(
+                        platforms={restarted.platform: PlatformConfig(enabled=True)}
+                    )
+                    assert restarted.platform in gateway.get_connected_platforms()
+                    assert await restarted.connect()
+                    async with asyncio.timeout(5):
+                        while not notices:
+                            await asyncio.sleep(0.01)
+                    await restarted.disconnect()
+                    assert len(notices) == 1
+                    return
+                await restarted.poll()
+                if case in {"notice-retry", "notice-timeout"}:
+                    assert len(notices) == 1, (
+                        "An ambiguous session creation was invisible"
+                    )
+                    assert "issue" in notices[0] and "PRIVATE" not in notices[0]
+                    await restarted.poll()
+                    assert len(notices) == 1
+                    import time
+
+                    with patch("time.time", return_value=time.time() + 3600):
+                        await make().poll()
+                        await make().poll()
+                    assert len(notices) == 2 and notices[0] == notices[1]
                 assert (
                     sum("agentSessionCreateOnIssue" in r["query"] for r in records) == 1
                 )
@@ -494,6 +655,68 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "recover-stop":
                     prompts.insert(0, prompt("stop", True))
                 adapter = make()
+            if case.startswith("lost-result") or case.startswith("lost-completion"):
+                try:
+                    await adapter.poll()
+                except Exception as error:
+                    assert type(error).__name__ == "ProtocolError"
+                else:
+                    raise AssertionError("Expected an ambiguous response")
+                await adapter.disconnect()
+                fresh = make()
+                await fresh.poll()
+                await fresh.poll()
+                if case == "lost-completion-chain":
+                    import time
+
+                    base = time.time()
+                    for offset in (70, 140, 210):
+                        with patch("time.time", return_value=base + offset):
+                            await make().poll()
+                    assert not notices, (
+                        "New publication inherited exhausted recovery attempts"
+                    )
+                    assert fresh.store.get("run")["phase"] == "done"
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    assert len(delivered) == 1
+                    return
+                if case == "lost-completion-stop":
+                    assert not notices and fresh.store.get("run")["phase"] == "stopped"
+                    assert "Sample verified." not in json.dumps(records)
+                    return
+                if case in {
+                    "lost-completion-stale",
+                    "lost-result-transient",
+                    "lost-result-foreign",
+                    "lost-result-signal",
+                }:
+                    assert not notices, (
+                        "Operator interrupted before recovery was exhausted"
+                    )
+                    assert sum("query Readback" in r["query"] for r in records) == 1
+                    import time
+
+                    base = time.time()
+                    for delay in (70, 140):
+                        with patch("time.time", return_value=base + delay):
+                            await make().poll()
+                assert len(delivered) == 1
+                if case == "lost-completion-stale":
+                    assert len(notices) == 1 and "Sample verified." not in json.dumps(
+                        records
+                    )
+                    return
+                assert sum("Sample verified." in json.dumps(r) for r in records) == 1
+                assert sum("agentSessionUpdate" in r["query"] for r in records) == 2
+                if case in {"lost-result-foreign", "lost-result-signal"}:
+                    assert len(notices) == 1
+                else:
+                    assert fresh.store.get("run")["phase"] == "done", (
+                        "Provider evidence was ignored"
+                    )
+                    assert not notices
+                await fresh.disconnect()
+                return
             if case == "valid-rotation":
                 os.environ["LINEAR_AGENT_TOKEN"] = "rotated"
                 before = len(records)
@@ -532,6 +755,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             outgoing = json.dumps(records)
             assert "PRIVATE_" not in outgoing
             assert outgoing.count("Which sample?") == 1
+            if case == "lost-plan":
+                assert outgoing.count("agentSessionUpdate") == 2
             assert outgoing.count("Sample verified.") == (
                 0
                 if case
@@ -546,11 +771,21 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 else 1
             )
             assert outgoing.count("agentSessionCreateOnIssue") == 1
+            if case in {
+                "normal",
+                "gateway",
+                "stop",
+                "recover-stop",
+                "recover-confirmed",
+                "lost-plan",
+                "late-stop",
+                "lost-question",
+            }:
+                assert not notices, "A resolved conversation alerted the operator"
 
 
 if __name__ == "__main__":
     import sys
-    import subprocess
 
     cases = (
         "expired-request",
@@ -590,6 +825,20 @@ if __name__ == "__main__":
         "wrong-issue",
         "stop",
         "interrupted",
+        "notice-retry",
+        "notice-timeout",
+        "notice-profile",
+        "notice-offline",
+        "lost-result-signal",
+        "lost-plan",
+        "lost-completion",
+        "lost-completion-chain",
+        "lost-completion-stop",
+        "lost-completion-stale",
+        "lost-result",
+        "lost-result-transient",
+        "lost-question",
+        "lost-result-foreign",
         "extra",
         "gateway",
         "start-loop",

@@ -31,6 +31,22 @@ mutation Publish($input: AgentActivityCreateInput!) {
 """
 
 
+READBACK = """
+query Readback($session: String!, $kind: String!) {
+  agentSession(id: $session) {
+    id issue { id } appUser { id organization { id } } dismissedAt archivedAt
+    plan
+    activities(first: 2, orderBy: createdAt, filter: {type: {eq: $kind}}) {
+      nodes { archivedAt ephemeral signal user { id } content {
+        __typename
+        ... on AgentActivityResponseContent { body }
+        ... on AgentActivityElicitationContent { body }
+      } }
+    }
+  }
+}
+"""
+
 READ = """
 query Read($session: String!, $after: String) {
   agentSession(id: $session) {
@@ -140,6 +156,60 @@ class Linear:
             raise ValueError("Expected a public text update")
         activity = {"agentSessionId": session, "content": {"type": kind, "body": body}}
         await self._request(token, PUBLISH, {"input": activity}, "agentActivityCreate")
+
+    async def matches_write(
+        self,
+        token: str,
+        session: str,
+        *,
+        workspace: str,
+        issue: str,
+        app: str,
+        kind: str,
+        body: str,
+        plan_status: str | None,
+    ) -> bool:
+        """Require the exact public activity or a plan with no subsequent publication."""
+        expected = {
+            "response": "AgentActivityResponseContent",
+            "elicitation": "AgentActivityElicitationContent",
+        }[kind]
+        record = await self._request(
+            token, READBACK, {"session": session, "kind": kind}, "agentSession"
+        )
+        try:
+            owner = record["appUser"]
+            nodes = record["activities"]["nodes"]
+            scoped = (
+                record["id"] == session
+                and owner["id"] == app
+                and owner["organization"]["id"] == workspace
+                and record["issue"]["id"] == issue
+                and record["dismissedAt"] is None
+                and record["archivedAt"] is None
+                and isinstance(nodes, list)
+            )
+            if not scoped:
+                return False
+            if plan_status is not None:
+                plan = record["plan"]
+                return (
+                    nodes == []
+                    and isinstance(plan, dict)
+                    and plan.get("entries")
+                    == [{"content": body, "status": plan_status}]
+                )
+            return (
+                len(nodes) == 1
+                and nodes[0]["archivedAt"] is None
+                and nodes[0]["ephemeral"] is False
+                and nodes[0]["signal"] is None
+                and nodes[0]["user"]["id"] == app
+                and nodes[0]["content"]["__typename"] == expected
+                and nodes[0]["content"]["body"] == body
+            )
+        except (TypeError, KeyError):
+            raise ProtocolError("Incomplete activity readback") from None
 
     async def prompts(
         self,

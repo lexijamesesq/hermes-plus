@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .state import valid_record
+from .notice import validate_target
 
 if TYPE_CHECKING:
     from gateway.config import PlatformConfig
@@ -31,6 +32,7 @@ def settings(ctx: "PluginContext") -> dict[str, str]:
     }
     if not all(isinstance(value, str) and value.strip() for value in config.values()):
         raise ValueError("Linear sessions require complete, nonempty settings")
+    validate_target(ctx.get_config("recovery_target"))
     return config
 
 
@@ -45,7 +47,19 @@ def register(ctx: "PluginContext") -> None:
     def factory(config: "PlatformConfig") -> "Sessions":
         from .adapter import Sessions
 
-        return Sessions(config, ctx.state, lambda: settings(ctx))
+        return Sessions(
+            config,
+            ctx.state,
+            lambda: settings(ctx),
+            validate_target(ctx.get_config("recovery_target")),
+        )
+
+    def configured(config: "PlatformConfig") -> bool:
+        return bool(
+            get_scoped_secret("LINEAR_AGENT_TOKEN")
+            or ctx.state.get("run")
+            or ctx.state.get("request")
+        )
 
     ctx.register_platform(
         name=PLATFORM,
@@ -53,8 +67,7 @@ def register(ctx: "PluginContext") -> None:
         adapter_factory=factory,
         check_fn=lambda: True,
         allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
-        required_env=["LINEAR_AGENT_TOKEN"],
-        is_connected=lambda config: bool(get_scoped_secret("LINEAR_AGENT_TOKEN")),
+        is_connected=configured,
     )
 
     def request() -> bool:
