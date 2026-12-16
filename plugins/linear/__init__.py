@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .state import valid_record
+from .state import Cancellation, valid_record
 from .notice import validate_target
 
 if TYPE_CHECKING:
@@ -55,6 +55,8 @@ def can_connect(store: "PluginState") -> bool:
 def register(ctx: "PluginContext") -> None:
     from gateway.session_context import bound_session_env
 
+    cancellation = Cancellation()
+
     def factory(config: "PlatformConfig") -> "Sessions":
         from .adapter import Sessions
 
@@ -63,6 +65,7 @@ def register(ctx: "PluginContext") -> None:
             ctx.state,
             lambda: settings(ctx),
             validate_target(ctx.get_config("recovery_target")),
+            cancellation,
         )
 
     def configured(config: "PlatformConfig") -> bool:
@@ -87,6 +90,8 @@ def register(ctx: "PluginContext") -> None:
         return True
 
     def confirm() -> bool:
+        if cancellation.revoked.is_set():
+            return False
         run = ctx.state.get("run") or {}
         config = settings(ctx)
         if (

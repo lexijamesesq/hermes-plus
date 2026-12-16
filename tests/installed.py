@@ -326,6 +326,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
 
             delivered: list[MessageEvent | dict[str, object]] = []
             cancelled = asyncio.Event()
+            ticks: list[int] = []
 
             blocked = case.startswith("active-")
 
@@ -465,7 +466,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             )
             await adapter.disconnect()
             adapter = make()
-            if case == "gateway":
+            if case == "gateway" or case.startswith("gateway-"):
                 from gateway.run import GatewayRunner
                 from gateway.config import GatewayConfig
                 from gateway.session_authority import initialize_session_authority
@@ -494,7 +495,54 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         }
                     return {"final_response": "PRIVATE_MODEL_OUTPUT", "messages": []}
 
-                patches.enter_context(patch.object(runner, "_run_agent", turn))
+                if case.startswith("gateway-"):
+                    from gateway.run_turn_runner import TurnRunner
+                    from gateway.turn_context import TurnContext
+
+                    class Worker:
+                        interrupted = False
+
+                        def interrupt(self, *args: object, **kwargs: object) -> None:
+                            self.interrupted = True
+
+                        def clear_interrupt(self) -> None:
+                            self.interrupted = False
+
+                    async def active_turn(
+                        event: MessageEvent,
+                        source: Any,
+                        quick_key: str,
+                        run_generation: int,
+                    ) -> None:
+                        ctx = TurnContext(
+                            session_id=runner.session_store.peek_session_id(quick_key),
+                            session_key=quick_key,
+                            source=source,
+                        )
+                        # Follow the pinned Hermes messaging Stop fixture. Only the worker is fake.
+                        claim: object = TurnRunner(runner, ctx)._approval_owner
+                        assert isinstance(claim, tuple)
+                        owner, sid, generation = claim
+                        worker = Worker()
+                        owner.adopt_agent(sid, generation, worker)
+                        delivered.append(event)
+                        while not worker.interrupted:
+                            ticks.append(1)
+                            await asyncio.sleep(0.01)
+                        cancelled.set()
+                        captured = execution_result.get()
+                        if captured is not None:
+                            captured["result"] = {
+                                "final_response": "",
+                                "messages": [],
+                                "interrupted": True,
+                            }
+
+                    patches.enter_context(
+                        patch.object(runner, "_handle_message_with_agent", active_turn)
+                    )
+                else:
+                    patches.enter_context(patch.object(runner, "_run_agent", turn))
             if case == "wrong-operator":
                 other = prompt("untrusted")
                 other["user"]["id"] = "other"
@@ -549,6 +597,69 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 while not delivered:
                     await asyncio.sleep(0.01)
             assert len(delivered) == 1
+            if case.startswith("gateway-"):
+                import time
+
+                if case == "gateway-denied":
+                    os.environ["LINEARSESSIONS_ALLOWED_USERS"] = "unrelated"
+                if case in {"gateway-stop", "gateway-denied"} or case.startswith(
+                    "gateway-storage"
+                ):
+                    prompts.insert(0, prompt("stop", True))
+                if case == "gateway-edit":
+                    prompts[0]["content"]["body"] = "PRIVATE_EDIT"
+                if case.startswith("gateway-storage"):
+                    save = adapter.store.set
+
+                    def fail_save(name: str, value: object) -> None:
+                        if case == "gateway-storage-read":
+                            raise RuntimeError("PRIVATE_BAD_JSON")
+                        if case == "gateway-storage-final" and not (
+                            name == "run"
+                            and isinstance(value, dict)
+                            and value.get("phase") == "stopped"
+                        ):
+                            save(name, value)
+                            return
+                        raise OSError("PRIVATE_DISK")
+
+                    with patch.object(adapter.store, "set", side_effect=fail_save):
+                        await adapter.poll()
+                        assert len(notices) == 1 and "storage" in notices[0]
+                        await adapter.poll()
+                        assert len(notices) == 1
+                    assert not tool(
+                        "confirm",
+                        platform="linearsessions",
+                        chat_id="chat",
+                        user_id="operator",
+                        message_id="answer",
+                    )
+                    await adapter.poll()
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    await make().poll()
+                else:
+                    with patch(
+                        "time.time",
+                        return_value=time.time()
+                        + (3600 if case == "gateway-expiry" else 0),
+                    ):
+                        await adapter.poll()
+                if case == "gateway-denied":
+                    assert len(notices) == 1 and "may still be running" in notices[0]
+                    return
+                before = len(ticks)
+                await asyncio.sleep(0.5)
+                assert before > 0 and cancelled.is_set() and len(ticks) == before
+                assert len(delivered) == 1
+                assert len(notices) == (0 if case == "gateway-stop" else 1)
+                assert all(
+                    "paused" not in notice and "PRIVATE" not in notice
+                    for notice in notices
+                )
+                assert "Sample verified." not in json.dumps(records)
+                await adapter.disconnect()
+                return
             event = delivered[0]
             if case != "gateway":
                 assert not isinstance(event, dict)
@@ -702,6 +813,54 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 else:
                     raise AssertionError("Expected an ambiguous response")
+                if case.startswith("lost-result-hold-"):
+                    import time
+
+                    # Exercise the live listener. Restore the disk on its first scheduled retry.
+                    recovered = asyncio.Event()
+                    real_sleep = asyncio.sleep
+                    save_record = adapter.store.set
+
+                    def save_when_recovered(name: str, value: object) -> None:
+                        if not recovered.is_set():
+                            raise OSError("PRIVATE_DISK")
+                        save_record(name, value)
+
+                    async def next_poll(seconds: float) -> None:
+                        if asyncio.current_task() is adapter.listener and seconds >= 1:
+                            recovered.set()
+                            await real_sleep(0)
+                        else:
+                            await real_sleep(seconds)
+
+                    now = time.time()
+                    if case == "lost-result-hold-expired":
+                        now += 3600
+                    else:
+                        config["plugins"]["entries"]["linear"]["settings"][
+                            "outcome"
+                        ] = "Changed outcome"
+                        (home / "config.yaml").write_text(json.dumps(config))
+                    with (
+                        patch.object(
+                            adapter.store, "set", side_effect=save_when_recovered
+                        ),
+                        patch("asyncio.sleep", next_poll),
+                        patch("time.time", return_value=now),
+                    ):
+                        assert await adapter.connect()
+                        assert adapter.listener is not None
+                        await asyncio.wait_for(adapter.listener, timeout=4)
+                    assert recovered.is_set(), (
+                        "Listener exited while a hold was pending"
+                    )
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert len(notices) == 1 and "storage" in notices[0]
+                    await adapter.disconnect()
+                    await make().poll()
+                    assert len(notices) == 1
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    return
                 await adapter.disconnect()
                 fresh = make()
                 await fresh.poll()
@@ -885,12 +1044,21 @@ if __name__ == "__main__":
         "lost-completion-stop",
         "lost-completion-stale",
         "lost-result",
+        "lost-result-hold-expired",
+        "lost-result-hold-drift",
         "lost-result-transient",
         "lost-result-throttled",
         "lost-question",
         "lost-result-foreign",
         "extra",
         "gateway",
+        "gateway-stop",
+        "gateway-denied",
+        "gateway-storage",
+        "gateway-storage-read",
+        "gateway-storage-final",
+        "gateway-edit",
+        "gateway-expiry",
         "start-loop",
         "late-stop",
         "edited",
