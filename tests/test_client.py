@@ -129,7 +129,7 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         return {
             "id": key,
             "signal": "stop" if stop else None,
-            "user": {"id": user},
+            "user": {"id": user, "active": True, "app": False},
             "content": {"__typename": "AgentActivityPromptContent", "body": "proceed"},
         }
 
@@ -224,3 +224,17 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
                 "token", "session", "response", {"raw": "private"}
             )
         self.assertFalse(self.requests)
+
+    async def test_inactive_and_nonhuman_senders_cannot_supply_instructions(self):
+        inactive = self.prompt("stale")
+        inactive["user"]["active"] = False
+        bot = self.prompt("peer")
+        bot["user"]["app"] = True
+        self.page([bot, inactive])
+        self.assertEqual(await self.poll(), [])
+
+    async def test_scope_change_while_paging_discards_all_prompts(self):
+        self.page([self.prompt("new")], "cursor")
+        self.page([self.prompt("old")], issue={"id": "another"})
+        with self.assertRaises(ProtocolError):
+            await self.poll()

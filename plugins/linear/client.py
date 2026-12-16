@@ -27,7 +27,7 @@ query Read($session: String!, $after: String) {
   agentSession(id: $session) {
     id issue { id } appUser { id organization { id } } dismissedAt archivedAt
     activities(first: 25, after: $after, orderBy: createdAt) {
-      nodes { id signal user { id } content { __typename ... on AgentActivityPromptContent { body } } }
+      nodes { id signal user { id active app } content { __typename ... on AgentActivityPromptContent { body } } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -151,6 +151,8 @@ class Linear:
                     if (
                         content["__typename"] != "AgentActivityPromptContent"
                         or node["user"]["id"] != actor
+                        or node["user"]["active"] is not True
+                        or node["user"]["app"] is not False
                     ):
                         continue
                     key = node["id"]
