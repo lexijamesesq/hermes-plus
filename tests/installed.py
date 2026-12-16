@@ -611,12 +611,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case.startswith("gateway-storage"):
                     save = adapter.store.set
 
-                    def fail_save(name: str, value: Any) -> None:
+                    def fail_save(name: str, value: object) -> None:
                         if case == "gateway-storage-read":
                             raise RuntimeError("PRIVATE_BAD_JSON")
-                        if (
-                            case == "gateway-storage-final"
-                            and value.get("phase") != "stopped"
+                        if case == "gateway-storage-final" and not (
+                            name == "run"
+                            and isinstance(value, dict)
+                            and value.get("phase") == "stopped"
                         ):
                             save(name, value)
                             return
