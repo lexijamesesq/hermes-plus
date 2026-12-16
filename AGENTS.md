@@ -1,3 +1,8 @@
+---
+notion_project: "https://app.notion.com/p/4385f53f7dbc81428db4cc3d05eed96d"
+notion_knowledge: "collection://4385f53f-7dbc-81cd-9126-000b954d7103"
+---
+
 # Agent working contract
 
 The existing estate Git template installs pre-commit, pre-push, commit-msg and
@@ -79,6 +84,10 @@ Fixture repositories must clear inherited Git routing so tests cannot mutate the
 caller's object store. Distinguish source tests from actual installed-agent proof.
 
 ## hermes-plus
+
+Maintainers can find the private project overview and Knowledge database
+in Notion through this file’s front matter. The public guides below cover
+contributions without requiring workspace access.
 
 Read [the architecture](ARCHITECTURE.md) and [contributor workflow](CONTRIBUTING.md)
 before planning changes. Preserve the public Python plugin boundary. Keep
