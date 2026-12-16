@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import logging
+import time
 import hashlib
 from contextlib import suppress
 
@@ -24,8 +25,9 @@ class Sessions(BasePlatformAdapter):
     def __init__(self, config, state, settings):
         super().__init__(config, Platform(PLATFORM))
         self.store = state
-        self.settings = settings
-        self.key = binding(settings)
+        self.current_settings = settings
+        self.settings = settings()
+        self.key = binding(self.settings)
         self.listener = None
 
     async def connect(self, *, is_reconnect=False):
@@ -71,10 +73,30 @@ class Sessions(BasePlatformAdapter):
                     "linear_poll", "Local session failure", retryable=False
                 )
                 return
+            run = self.store.get("run")
+            if run and run["phase"] not in ("waiting", "working"):
+                return
+            pending = run or self.store.get("request")
+            if pending:
+                delay = min(delay, max(0, pending["deadline"] - time.time()))
             await asyncio.sleep(delay)
 
+    def still_valid(self, run):
+        if (
+            time.time() >= run["deadline"]
+            or binding(self.current_settings()) != self.key
+            or run["binding"] != self.key
+        ):
+            self.store.set("run", dict(run, phase="needs_review"))
+            log.warning(
+                "Linear pilot deadline expired or settings changed. Reconcile the conversation before proceeding."
+            )
+            return False
+        return True
+
     async def poll(self):
-        if self.store.get("request") != self.key:
+        request = self.store.get("request")
+        if not request:
             return
         with (self.store.data_dir / "session.lock").open("ab") as lock:
             try:
@@ -82,9 +104,9 @@ class Sessions(BasePlatformAdapter):
             except BlockingIOError:
                 return
             run = self.store.get("run")
-            if run is not None and (
-                run["binding"] != self.key or run["phase"] not in ("waiting", "working")
-            ):
+            if run is not None and (run["phase"] not in ("waiting", "working")):
+                return
+            if not self.still_valid(run or request):
                 return
             token = get_scoped_secret("LINEAR_AGENT_TOKEN")
             if not token:
@@ -92,11 +114,11 @@ class Sessions(BasePlatformAdapter):
             async with aiohttp.ClientSession() as http:
                 api = Linear(http)
                 if run is None:
-                    await self.start_conversation(api, token)
+                    await self.start_conversation(api, token, request)
                 else:
                     await self.read_conversation(api, token, run)
 
-    async def start_conversation(self, api, token):
+    async def start_conversation(self, api, token, request):
         cfg = self.settings
         if not await api.verify(token, cfg["workspace"], cfg["app"], cfg["issue"]):
             self.store.set("run", {"binding": self.key, "phase": "refused"})
@@ -105,13 +127,19 @@ class Sessions(BasePlatformAdapter):
             )
             return
         # Persist intent before each remote effect. A lost response requires inspection.
-        run = {"binding": self.key, "phase": "opening"}
+        if not self.still_valid(request):
+            return
+        run = dict(request, phase="opening")
         self.store.set("run", run)
         sid = await api.start(token, cfg["issue"])
         run.update(session=sid, phase="planning")
         self.store.set("run", run)
+        if not self.still_valid(run):
+            return
         await api.plan(token, sid, [(cfg["plan"], "inProgress")])
         self.store.set("run", dict(run, phase="asking"))
+        if not self.still_valid(run):
+            return
         await api.publish(token, sid, "elicitation", cfg["question"])
         self.store.set("run", dict(run, phase="waiting"))
 
@@ -130,6 +158,8 @@ class Sessions(BasePlatformAdapter):
         cfg = self.settings
         sid = run["session"]
         prompts = await self.prompts(api, token, sid)
+        if not self.still_valid(run):
+            return
         if not prompts:
             if run["phase"] == "working":
                 self.store.set("run", dict(run, phase="needs_review"))
@@ -163,7 +193,11 @@ class Sessions(BasePlatformAdapter):
                 self.store.set(
                     "run",
                     dict(
-                        run, phase="working", prompt=prompt.id, fingerprint=fingerprint
+                        run,
+                        phase="working",
+                        prompt=prompt.id,
+                        fingerprint=fingerprint,
+                        deadline=min(run["deadline"], time.time() + 900),
                     ),
                 )
                 return Evidence.UNKNOWN
@@ -191,6 +225,8 @@ class Sessions(BasePlatformAdapter):
             await api.plan(token, sid, [(cfg["plan"], "completed")])
             # A Stop or correction can arrive during the plan mutation.
             latest = await self.prompts(api, token, sid)
+            if not self.still_valid(run):
+                return
             if latest != prompts:
                 self.store.set("run", dict(run, phase="needs_review"))
                 return

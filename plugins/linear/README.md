@@ -68,7 +68,15 @@ acceptance only. The plugin cannot independently verify an agent's judgment.
 
 Run one gateway per profile on a local POSIX filesystem. No Linear call occurs
 until the scheduled tool queues a request. Polling waits 30 seconds between
-reads for a reply and five seconds during active work. Stop signals request
+reads for a reply and five seconds during active work. The whole request expires
+after 24 hours. Once a prompt arrives, the agent has at most 15 minutes to
+confirm. Both deadlines survive a restart. Expiry or a settings change stops
+polling, records `needs_review` and emits a warning. Check the provider and
+local work before intervening. Expiry cannot terminate external tasks.
+Incomplete verification reads back off. A confirmed identity mismatch or
+archived issue ends the request before session creation.
+
+Stop signals request
 local cancellation. They cannot reverse a completed action or prevent a write
 already in flight. A Stop, a changed answer or multiple replies can leave the
 issue needing human attention. The pilot does not accept delegation.

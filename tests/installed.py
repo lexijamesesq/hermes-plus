@@ -75,6 +75,8 @@ async def run(home, case):
         if case == "wrong-workspace":
             owner["organization"]["id"] = "other"
         if "viewer" in query:
+            if case == "incomplete" and len(records) == 1:
+                return web.json_response({"data": {"viewer": None, "issue": None}})
             data = {
                 "viewer": owner,
                 "issue": {
@@ -178,6 +180,23 @@ async def run(home, case):
                     scope.exit()
 
             assert await asyncio.to_thread(schedule)
+            if case == "incomplete":
+                try:
+                    await adapter.poll()
+                except Exception as error:
+                    assert type(error).__name__ == "ProtocolError"
+                else:
+                    raise AssertionError("Expected a retryable incomplete response")
+                assert len(records) == 1
+            if case == "expired-request":
+                import time
+
+                with patch("time.time", return_value=time.time() + 86401):
+                    await adapter.poll()
+                await make().poll()
+                assert not records
+                await adapter.disconnect()
+                return
             if case == "start-loop":
                 assert await adapter.connect()
                 async with asyncio.timeout(5):
@@ -275,6 +294,19 @@ async def run(home, case):
             )
             for field in source:
                 assert not tool("confirm", **{**source, field: "unbound"})
+            if case == "timeout":
+                await adapter.disconnect()
+                before = len(records)
+                restarted = make()
+                import time
+
+                with patch("time.time", return_value=time.time() + 3600):
+                    await restarted.poll()
+                await restarted.poll()
+                assert not tool("confirm", **source)
+                assert len(records) == before
+                await restarted.disconnect()
+                return
             if case == "active-stop":
                 prompts.insert(0, prompt("stop", True))
                 await adapter.poll()
@@ -285,6 +317,17 @@ async def run(home, case):
                 return
             if case != "gateway":
                 assert tool("confirm", **source)
+            if case == "drift":
+                config["plugins"]["entries"]["linear"]["settings"]["outcome"] = (
+                    "Different outcome"
+                )
+                (home / "config.yaml").write_text(json.dumps(config))
+                before = len(records)
+                await adapter.poll()
+                await adapter.disconnect()
+                await make().poll()
+                assert len(records) == before
+                return
             if case == "edited":
                 prompts[0]["content"]["body"] = "PRIVATE_EDIT"
             if case == "extra":
@@ -308,6 +351,10 @@ if __name__ == "__main__":
     import subprocess
 
     cases = (
+        "expired-request",
+        "incomplete",
+        "timeout",
+        "drift",
         "active-stop",
         "normal",
         "wrong-app",

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import time
 
 PLATFORM = "linearsessions"
 
@@ -35,7 +36,7 @@ def register(ctx):
     def factory(config):
         from .adapter import Sessions
 
-        return Sessions(config, ctx.state, settings(ctx))
+        return Sessions(config, ctx.state, lambda: settings(ctx))
 
     ctx.register_platform(
         name=PLATFORM,
@@ -51,15 +52,19 @@ def register(ctx):
         if bound_session_env("HERMES_CRON_SESSION") != "1":
             return False
         key = binding(settings(ctx))
-        if ctx.state.get("run") or ctx.state.get("request") not in (None, key):
+        if ctx.state.get("run") or ctx.state.get("request"):
             return False
-        ctx.state.set("request", key)
+        ctx.state.set("request", {"binding": key, "deadline": time.time() + 86400})
         return True
 
     def confirm():
         run = ctx.state.get("run") or {}
         config = settings(ctx)
-        if run.get("phase") != "working" or run.get("binding") != binding(config):
+        if (
+            run.get("phase") != "working"
+            or run.get("binding") != binding(config)
+            or time.time() >= run["deadline"]
+        ):
             return False
         required = {
             "PLATFORM": PLATFORM,

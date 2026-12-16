@@ -36,7 +36,8 @@ leaves the receipt pending. A lock alone says nothing about external work.
 
 The store retains IDs and one empty lock file per activity. It stores no
 prompt text. Keep the lock files in place while any consumer can run.
-Retention policy and integration with Hermes remain open.
+The [Hermes adapter](plugins/linear/adapter.py) uses these receipts for
+answer delivery. Automatic retention limits remain open.
 
 ## Linear sessions
 

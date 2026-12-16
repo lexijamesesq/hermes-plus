@@ -96,16 +96,18 @@ class Linear:
         try:
             viewer = data["viewer"]
             target = data["issue"]
-            return (
-                viewer["app"] is True
-                and viewer["active"] is True
-                and viewer["id"] == app
-                and viewer["organization"]["id"] == workspace
-                and target["id"] == issue
-                and target["archivedAt"] is None
-            )
+            ids = (viewer["organization"]["id"], viewer["id"], target["id"])
+            flags = (viewer["app"], viewer["active"])
+            archived = target["archivedAt"]
         except (KeyError, TypeError):
-            return False
+            raise ProtocolError("Incomplete verification response") from None
+        if (
+            not all(isinstance(value, str) and value.strip() for value in ids)
+            or not all(type(value) is bool for value in flags)
+            or (archived is not None and not isinstance(archived, str))
+        ):
+            raise ProtocolError("Invalid verification response")
+        return ids == (workspace, app, issue) and all(flags) and archived is None
 
     async def start(self, token: str, issue: str) -> str:
         result = await self._request(

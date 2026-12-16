@@ -276,3 +276,38 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [p.id for p in prompts], ["oldest", *[str(i) for i in reversed(range(20))]]
         )
+
+    async def test_verify_distinguishes_rejection_from_incomplete_data(self):
+        owner = {
+            "id": "app",
+            "app": True,
+            "active": True,
+            "organization": {"id": "workspace"},
+        }
+        issue = {"id": "issue", "archivedAt": None}
+
+        async def verify(viewer, target):
+            self.responses.append(
+                web.json_response({"data": {"viewer": viewer, "issue": target}})
+            )
+            return await self.client.verify("token", "workspace", "app", "issue")
+
+        self.assertTrue(await verify(owner, issue))
+        self.assertFalse(
+            await verify(owner, dict(issue, archivedAt="2026-01-01T00:00:00Z"))
+        )
+        self.assertFalse(await verify(dict(owner, active=False), issue))
+        self.assertFalse(await verify(dict(owner, app=False), issue))
+        for viewer, target in (
+            (None, issue),
+            (owner, None),
+            (owner, {}),
+            ({}, issue),
+            (dict(owner, app="true"), issue),
+            (dict(owner, id=None), issue),
+        ):
+            with (
+                self.subTest(viewer=viewer, target=target),
+                self.assertRaises(ProtocolError),
+            ):
+                await verify(viewer, target)
