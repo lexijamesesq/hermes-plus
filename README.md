@@ -1,12 +1,12 @@
 # hermes-plus
 
-Independent Python plugins for Hermes Agent. The first planned plugin connects a self-hosted agent to Linear issue conversations.
+Independent Python plugins for Hermes Agent. The first plugin connects a self-hosted agent to Linear issue conversations.
 
 ## Development status
 
-This repository contains a Linear session client and an activity receipt store.
-The plugin is under development. No gateway or background polling starts on
-import.
+The [Linear pilot](plugins/linear/README.md) connects a scheduled finding
+to one issue, one authorized reply and a predefined public outcome. It is an
+experimental integration. Use a disposable Hermes profile and a test issue.
 
 Run the focused tests from the repository root with Python 3.14, SQLite and
 `aiohttp` 3.14.5, as supplied by the Hermes Agent v1.0.2 Linux image.

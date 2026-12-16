@@ -1,0 +1,9 @@
+name: linear
+label: Linear sessions
+kind: platform
+version: "0.1.0"
+description: Run a bounded Linear issue conversation from a scheduled Hermes turn.
+requires_env:
+  - name: LINEAR_AGENT_TOKEN
+    description: Short-lived Linear agent access token
+    password: true

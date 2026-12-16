@@ -6,6 +6,13 @@ from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+VERIFY = """
+query Verify($issue: String!) {
+  viewer { id app active organization { id } }
+  issue(id: $issue) { id archivedAt }
+}
+"""
+
 START = """
 mutation Start($input: AgentSessionCreateOnIssue!) {
   agentSessionCreateOnIssue(input: $input) { success agentSession { id } }
@@ -75,12 +82,30 @@ class Linear:
         if not isinstance(payload, dict) or payload.get("errors"):
             raise ProtocolError("Linear returned an invalid or partial response")
         data = payload.get("data")
+        if field is None and isinstance(data, dict):
+            return data
         result = data.get(field) if isinstance(data, dict) else None
         if not isinstance(result, dict) or (
             field != "agentSession" and result.get("success") is not True
         ):
             raise ProtocolError("Linear did not confirm the operation")
         return result
+
+    async def verify(self, token: str, workspace: str, app: str, issue: str) -> bool:
+        data = await self._request(token, VERIFY, {"issue": issue}, None)
+        try:
+            viewer = data["viewer"]
+            target = data["issue"]
+            return (
+                viewer["app"] is True
+                and viewer["active"] is True
+                and viewer["id"] == app
+                and viewer["organization"]["id"] == workspace
+                and target["id"] == issue
+                and target["archivedAt"] is None
+            )
+        except (KeyError, TypeError):
+            return False
 
     async def start(self, token: str, issue: str) -> str:
         result = await self._request(

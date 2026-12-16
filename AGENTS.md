@@ -86,9 +86,8 @@ credentials, role policy and deployment configuration outside this repository.
 ## Setup and checks
 
 Start with the hook setup above. Run `pre-commit run --all-files` for the
-repository baseline. No plugin ships in the initial checkout. Each plugin
-should document its supported Hermes versions, install command and focused
-tests alongside its source.
+repository baseline. Run the Linear client and receipt suite from the root README.
+The Linear plugin README covers the installed tests in a disposable runtime.
 
 ## CI and conventions
 
