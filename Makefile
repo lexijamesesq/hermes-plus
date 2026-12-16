@@ -27,9 +27,12 @@ package:
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
-	$(RUN) --env PYTHONPATH=/opt/hermes \
-		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
-		$(HERMES) tests/installed.py gateway /work/linear.tar.gz
+	set -e; for scenario in gateway lost-completion-chain notice-offline notice-retry; do \
+		echo "Testing packaged plugin: $$scenario"; \
+		$(RUN) --env PYTHONPATH=/opt/hermes \
+			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+			$(HERMES) tests/installed.py "$$scenario" /work/linear.tar.gz; \
+	done
 
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \

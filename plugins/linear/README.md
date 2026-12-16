@@ -39,6 +39,7 @@ plugins:
         app: app-user-uuid
         issue: issue-uuid
         operator: human-user-uuid
+        recovery_target: "slack:C01234567"
         plan: Confirm the test sample
         question: Which sample should I check?
         outcome: I verified the requested sample.
@@ -51,6 +52,13 @@ platform_toolsets:
   cron: [linear-start]
   linearsessions: [linear-confirm]
 ```
+
+Replace the example recovery target with an approved private operator
+destination in this profile. Use an explicit `platform:chat_id` supported by
+[Hermes send](https://hermesagent.com/docs/reference/cli-commands#hermes-send).
+Do not use the Linear conversation itself. Confirm authorization and test the
+destination separately before enabling the pilot. Existing pilot profiles
+need the new setting. Changing a destination requires a gateway restart.
 
 Give the scheduled job only the tools it needs. Any cron turn with access to
 `linear_session_start` can request this one conversation. Use a harmless
@@ -89,6 +97,38 @@ from its original handoff or a saved confirmation only when all other fields
 match, the pending receipt still exists, and fresh Linear reads verify the
 actor, issue and unchanged answer. Recovery never dispatches a second turn.
 A confirmed outcome still represents the agent's attestation.
+
+### When the network drops during publication
+
+When a plan update loses its reply, the adapter checks the exact plan entries
+and verifies that the next public activity is absent. It checks the current
+prompts before proceeding. A completion also requires the original confirmation
+and a pending receipt. The adapter never repeats an uncertain plan update.
+
+An interrupted question or result may already exist in Linear. The adapter
+checks the current app and issue, then looks for one matching public activity
+from that app on the same session. A confirmed question resumes polling. A
+confirmed result with a matching local confirmation settles the handoff,
+even if the receipt was lost. A nonfinal response cannot settle a turn. Neither
+path repeats a mutation. Up to three reads, normally at least a minute apart,
+survive a restart. A missing session ID cannot be recovered by guessing which
+conversation belongs to this request.
+
+### When automatic recovery cannot decide
+
+The running adapter uses `hermes send` with the configured recovery target.
+The message contains a fixed explanation and the checks
+to make. It excludes the user's answer, model output, errors and tokens.
+The adapter retries failed or skipped delivery every five minutes, including
+after restart. A reported delivery ends retries. A crash between sending and
+recording success can duplicate a notice. Delivery does not prove a person
+read it. This path needs a running adapter, readable profile state and a
+working independent destination. A host outage or failure to load the plugin
+requires external monitoring. A saved request or run lets the platform reconnect
+without a Linear token to handle recovery. Use one dedicated process per
+profile. Routed profiles are refused. The child CLI receives the profile home,
+home directory, language and search path only. Configure the destination in
+that profile and verify it independently before enabling the pilot.
 
 After an unresolved write or handoff, inspect Linear and the Hermes turn
 before acting. The stored phase and IDs live in the plugin's profile data

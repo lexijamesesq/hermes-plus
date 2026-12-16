@@ -16,8 +16,9 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.session import build_session_key
 
-from . import PLATFORM, binding
+from . import PLATFORM, binding, can_connect
 from .client import Linear, ProtocolError, Prompt
+from .notice import notify
 from .state import Record, valid_record
 from .receipts import Receipts, Activity, Evidence
 
@@ -33,9 +34,11 @@ class Sessions(BasePlatformAdapter):
         config: PlatformConfig,
         state: "PluginState",
         settings: Callable[[], dict[str, str]],
+        recovery_target: str,
     ) -> None:
         super().__init__(config, Platform(PLATFORM))
         self.store = state
+        self.recovery_target = recovery_target
         self.current_settings = settings
         self.settings = settings()
         self.key = binding(self.settings)
@@ -44,7 +47,7 @@ class Sessions(BasePlatformAdapter):
         self.listener: asyncio.Task[None] | None = None
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
-        if not get_scoped_secret("LINEAR_AGENT_TOKEN"):
+        if not can_connect(self.store):
             return False
         if self.listener is None or self.listener.done():
             self.listener = asyncio.create_task(self.listen())
@@ -78,14 +81,7 @@ class Sessions(BasePlatformAdapter):
                 log.warning(
                     "Linear session read or write failed. Check the binding and reconcile pending writes."
                 )
-                delay = 60
-                if (
-                    exc.retry_after
-                    and len(exc.retry_after) < 10
-                    and exc.retry_after.isascii()
-                    and exc.retry_after.isdigit()
-                ):
-                    delay = max(delay, int(exc.retry_after))
+                delay = exc.retry_delay()
             except Exception:
                 log.error(
                     "Linear session polling paused. Check the local state before restarting."
@@ -99,7 +95,12 @@ class Sessions(BasePlatformAdapter):
             if run is not None and (
                 not valid_record(run) or run.get("phase") not in ("waiting", "working")
             ):
-                return
+                if isinstance(run, dict) and run.get("phase") in ("done", "stopped"):
+                    return
+                if self.store.get("notice_sent") is True:
+                    return
+                await asyncio.sleep(max(delay, 30))
+                continue
             pending = run or self.store.get("request")
             if valid_record(pending):
                 delay = min(delay, max(0, pending["deadline"] - time.time()))
@@ -153,89 +154,221 @@ class Sessions(BasePlatformAdapter):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            request: object = self.store.get("request")
-            saved: object = self.store.get("run")
-            if self._admitted is None and request is None and saved is None:
-                return
-            if (
-                self._admitted is None
-                and isinstance(saved, dict)
-                and saved.get("phase")
-                in (
-                    "opening",
+            run = self.store.get("run")
+            if isinstance(run, dict) and run.get("phase") in (
+                "opening",
+                "planning",
+                "completing",
+                "asking",
+                "finishing",
+                "needs_review",
+                "refused",
+            ):
+                if self.store.get("notice_sent") is True:
+                    return
+                phase = run["phase"]
+                if phase in (
                     "planning",
+                    "completing",
                     "asking",
                     "finishing",
+                ) and valid_record(run):
+                    if await self.resolve_or_wait(run):
+                        return
+                if self._admitted is not None:
+                    await self.hold(run)
+                await notify(self.store, self.recovery_target, phase)
+                return
+            await self.advance()
+            held = self.store.get("run")
+            if isinstance(held, dict) and held.get("phase") == "needs_review":
+                await notify(
+                    self.store,
+                    self.recovery_target,
                     "needs_review",
-                    "stopped",
-                    "done",
-                    "refused",
                 )
-            ):
-                return
 
-            repair = self.recovery_record(saved)
-            candidate: object = repair or saved
-            if self._admitted is not None and candidate != self._admitted[1]:
-                # Cancel by the trusted handoff key even when disk identity is lost.
-                await self.hold(self._admitted[1])
-                return
-            if candidate is None and valid_record(request) and "phase" not in request:
-                pending = request
-            elif valid_record(candidate) and candidate.get("phase") in (
-                "waiting",
-                "working",
+    async def resolve_or_wait(self, run: Record) -> bool:
+        """Read up to three times across restarts before escalating an uncertain write."""
+        now = time.time()
+        phase = run["phase"]
+        previous = self.store.get("readback")
+        count = 0
+        if isinstance(previous, dict) and previous.get("phase") == phase:
+            retries, next_check = previous.get("count"), previous.get("next")
+            if (
+                type(retries) is not int
+                or not 0 <= retries < 3
+                or not isinstance(next_check, (int, float))
             ):
-                pending = candidate
-                # Upgrade an in-progress pilot whose original request was retained.
-                if request != "consumed":
-                    self.store.set("request", "consumed")
+                return False
+            count = retries
+            if now < next_check and now < run["deadline"]:
+                return True
+        if now >= run["deadline"]:
+            return False
+        delay = 60
+        try:
+            if await self.reconcile_write(run):
+                return True
+        except ProtocolError as error:
+            delay = error.retry_delay()
+        # A verified plan can lead to a new, independently uncertain publication.
+        current = self.store.get("run")
+        next_phase = current.get("phase") if isinstance(current, dict) else None
+        if next_phase != phase:
+            if (phase, next_phase) not in (
+                ("planning", "asking"),
+                ("completing", "finishing"),
+            ):
+                return False
+            count = 0
+        else:
+            count += 1
+        self.store.set(
+            "readback",
+            {"phase": next_phase, "count": count, "next": time.time() + delay},
+        )
+        return count < 3
+
+    async def reconcile_write(self, run: Record) -> bool:
+        """Use Linear's activity record to settle an interrupted publication, never resend it."""
+        cfg = self.settings
+        token = get_scoped_secret("LINEAR_AGENT_TOKEN")
+        sid = run.get("session")
+        if (
+            not sid
+            or not isinstance(token, str)
+            or not token
+            or not await self.still_valid(run)
+        ):
+            return False
+        phase = run["phase"]
+        plan_status = {"planning": "inProgress", "completing": "completed"}.get(phase)
+        finishing = phase in ("finishing", "completing")
+        if finishing:
+            confirmation = self.store.get("confirmation")
+            if (
+                not valid_record(confirmation)
+                or confirmation.get("phase") != "working"
+                or dict(confirmation, phase=phase) != run
+            ):
+                return False
+        async with aiohttp.ClientSession() as http:
+            api = Linear(http)
+            if not await api.verify(token, cfg["workspace"], cfg["app"], cfg["issue"]):
+                return False
+            found = await api.matches_write(
+                token,
+                sid,
+                workspace=cfg["workspace"],
+                issue=cfg["issue"],
+                app=cfg["app"],
+                kind="response" if finishing else "elicitation",
+                body=cfg["plan"]
+                if plan_status
+                else cfg["outcome"]
+                if finishing
+                else cfg["question"],
+                plan_status=plan_status,
+            )
+            if not found or not await self.still_valid(run):
+                return False
+            if phase == "planning":
+                prompts = await self.prompts(api, token, sid)
+                if prompts:
+                    await self.hold(run, stopped=any(p.stop for p in prompts))
+                    return True
+                await self.ask(api, token, run)
+            elif phase == "completing":
+                # Revalidate the original prompt, deadline and pending receipt before publishing.
+                working = run.copy()
+                working["phase"] = "working"
+                await self.read_conversation(
+                    api, token, working, repairing=False, plan_complete=True
+                )
+            elif phase == "finishing":
+                key = Activity(cfg["workspace"], cfg["app"], sid, run["prompt"])
+                ledger = await asyncio.to_thread(Receipts, self.store.data_dir)
+                await self.finish(ledger, key, run)
             else:
-                await self.hold(saved if isinstance(saved, dict) else {})
-                log.error("Invalid Linear session record. Reconcile before restarting.")
-                return
-            if not await self.still_valid(pending):
-                return
-            if repair is not None:
+                self.store.set("run", dict(run, phase="waiting"))
+            return True
+
+    async def advance(self) -> None:
+        request: object = self.store.get("request")
+        saved: object = self.store.get("run")
+        if self._admitted is None and request is None and saved is None:
+            return
+        if (
+            self._admitted is None
+            and isinstance(saved, dict)
+            and saved.get("phase") in ("stopped", "done")
+        ):
+            return
+
+        repair = self.recovery_record(saved)
+        candidate: object = repair or saved
+        if self._admitted is not None and candidate != self._admitted[1]:
+            # Cancel by the trusted handoff key even when disk identity is lost.
+            await self.hold(self._admitted[1])
+            return
+        if candidate is None and valid_record(request) and "phase" not in request:
+            pending = request
+        elif valid_record(candidate) and candidate.get("phase") in (
+            "waiting",
+            "working",
+        ):
+            pending = candidate
+            # Upgrade an in-progress pilot whose original request was retained.
+            if request != "consumed":
+                self.store.set("request", "consumed")
+        else:
+            await self.hold(saved if isinstance(saved, dict) else {})
+            log.error("Invalid Linear session record. Reconcile before restarting.")
+            return
+        if not await self.still_valid(pending):
+            return
+        if repair is not None:
+            self._verified_digest = None
+        token = get_scoped_secret("LINEAR_AGENT_TOKEN")
+        if not isinstance(token, str) or not token.strip():
+            self._verified_digest = None
+            if pending.get("phase") == "working":
+                await self.hold(pending)
+                log.warning(
+                    "Linear credential lost during work. Reconcile before restarting."
+                )
+            return
+        async with aiohttp.ClientSession() as http:
+            api = Linear(http)
+            digest = hashlib.sha256(token.encode()).digest()
+            if self._verified_digest != digest:
                 self._verified_digest = None
-            token = get_scoped_secret("LINEAR_AGENT_TOKEN")
-            if not isinstance(token, str) or not token.strip():
-                self._verified_digest = None
-                if pending.get("phase") == "working":
-                    await self.hold(pending)
-                    log.warning(
-                        "Linear credential lost during work. Reconcile before restarting."
+                cfg = self.settings
+                try:
+                    verified = await api.verify(
+                        token, cfg["workspace"], cfg["app"], cfg["issue"]
                     )
-                return
-            async with aiohttp.ClientSession() as http:
-                api = Linear(http)
-                digest = hashlib.sha256(token.encode()).digest()
-                if self._verified_digest != digest:
-                    self._verified_digest = None
-                    cfg = self.settings
-                    try:
-                        verified = await api.verify(
-                            token, cfg["workspace"], cfg["app"], cfg["issue"]
-                        )
-                    except ProtocolError:
-                        if self._admitted is not None:
-                            await self.hold(pending)
-                        raise
-                    if not verified:
+                except ProtocolError:
+                    if self._admitted is not None:
                         await self.hold(pending)
-                        log.error(
-                            "Linear actor or issue mismatch. Reconcile before restarting."
-                        )
-                        return
-                    self._verified_digest = digest
-                    if not await self.still_valid(pending):
-                        return
-                if "phase" not in pending:
-                    await self.start_conversation(api, token, pending)
-                else:
-                    await self.read_conversation(
-                        api, token, pending, repairing=repair is not None
+                    raise
+                if not verified:
+                    await self.hold(pending)
+                    log.error(
+                        "Linear actor or issue mismatch. Reconcile before restarting."
                     )
+                    return
+                self._verified_digest = digest
+                if not await self.still_valid(pending):
+                    return
+            if "phase" not in pending:
+                await self.start_conversation(api, token, pending)
+            else:
+                await self.read_conversation(
+                    api, token, pending, repairing=repair is not None
+                )
 
     async def start_conversation(
         self, api: Linear, token: str, request: Record
@@ -252,10 +385,15 @@ class Sessions(BasePlatformAdapter):
         if not await self.still_valid(run):
             return
         await api.plan(token, sid, [(cfg["plan"], "inProgress")])
+        await self.ask(api, token, run)
+
+    async def ask(self, api: Linear, token: str, run: Record) -> None:
         self.store.set("run", dict(run, phase="asking"))
         if not await self.still_valid(run):
             return
-        await api.publish(token, sid, "elicitation", cfg["question"])
+        await api.publish(
+            token, run["session"], "elicitation", self.settings["question"]
+        )
         self.store.set("run", dict(run, phase="waiting"))
 
     async def prompts(self, api: Linear, token: str, sid: str) -> list[Prompt]:
@@ -270,7 +408,13 @@ class Sessions(BasePlatformAdapter):
         )
 
     async def read_conversation(
-        self, api: Linear, token: str, run: Record, *, repairing: bool
+        self,
+        api: Linear,
+        token: str,
+        run: Record,
+        *,
+        repairing: bool,
+        plan_complete: bool = False,
     ) -> None:
         cfg = self.settings
         sid = run["session"]
@@ -347,23 +491,28 @@ class Sessions(BasePlatformAdapter):
                 )
             )
         elif self.store.get("confirmation") == run:
+            if not plan_complete:
+                self.store.set("run", dict(run, phase="completing"))
+                await api.plan(token, sid, [(cfg["plan"], "completed")])
+                # A Stop or correction can arrive during the plan mutation.
+                latest = await self.prompts(api, token, sid)
+                if not await self.still_valid(run):
+                    return
+                if latest != prompts:
+                    await self.hold(run, stopped=any(p.stop for p in latest))
+                    return
             self.store.set("run", dict(run, phase="finishing"))
-            await api.plan(token, sid, [(cfg["plan"], "completed")])
-            # A Stop or correction can arrive during the plan mutation.
-            latest = await self.prompts(api, token, sid)
-            if not await self.still_valid(run):
-                return
-            if latest != prompts:
-                await self.hold(run)
-                return
             await api.publish(token, sid, "response", cfg["outcome"])
 
-            def verified() -> Evidence:
-                return Evidence.COMPLETED
+            await self.finish(ledger, key, run)
 
-            await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
-            self.store.set("run", dict(run, phase="done"))
-            self._admitted = None
+    async def finish(self, ledger: Receipts, key: Activity, run: Record) -> None:
+        def verified() -> Evidence:
+            return Evidence.COMPLETED
+
+        await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
+        self.store.set("run", dict(run, phase="done"))
+        self._admitted = None
 
     async def send(
         self,

@@ -7,10 +7,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .state import valid_record
+from .notice import validate_target
 
 if TYPE_CHECKING:
     from gateway.config import PlatformConfig
     from hermes_cli.plugins_context import PluginContext
+    from hermes_cli.plugins_state import PluginState
     from .adapter import Sessions
 
 PLATFORM = "linearsessions"
@@ -31,6 +33,7 @@ def settings(ctx: "PluginContext") -> dict[str, str]:
     }
     if not all(isinstance(value, str) and value.strip() for value in config.values()):
         raise ValueError("Linear sessions require complete, nonempty settings")
+    validate_target(ctx.get_config("recovery_target"))
     return config
 
 
@@ -38,14 +41,32 @@ def binding(config: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
-def register(ctx: "PluginContext") -> None:
+def can_connect(store: "PluginState") -> bool:
+    from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
+
+    return not serves_routed_profile() and bool(
+        get_scoped_secret("LINEAR_AGENT_TOKEN")
+        or store.get("run")
+        or store.get("request")
+    )
+
+
+def register(ctx: "PluginContext") -> None:
     from gateway.session_context import bound_session_env
 
     def factory(config: "PlatformConfig") -> "Sessions":
         from .adapter import Sessions
 
-        return Sessions(config, ctx.state, lambda: settings(ctx))
+        return Sessions(
+            config,
+            ctx.state,
+            lambda: settings(ctx),
+            validate_target(ctx.get_config("recovery_target")),
+        )
+
+    def configured(config: "PlatformConfig") -> bool:
+        return can_connect(ctx.state)
 
     ctx.register_platform(
         name=PLATFORM,
@@ -53,8 +74,7 @@ def register(ctx: "PluginContext") -> None:
         adapter_factory=factory,
         check_fn=lambda: True,
         allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
-        required_env=["LINEAR_AGENT_TOKEN"],
-        is_connected=lambda config: bool(get_scoped_secret("LINEAR_AGENT_TOKEN")),
+        is_connected=configured,
     )
 
     def request() -> bool:
