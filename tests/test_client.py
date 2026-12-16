@@ -1,0 +1,278 @@
+import unittest
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
+
+from linear.client import Linear, ProtocolError
+
+
+class Conversation(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.requests = []
+        self.responses = []
+
+        async def respond(request):
+            self.requests.append(
+                (request.headers.get("Authorization"), await request.json())
+            )
+            return self.responses.pop(0)
+
+        app = web.Application()
+        app.router.add_post("/graphql", respond)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        session = ClientSession()
+        self.addAsyncCleanup(session.close)
+
+        class Loopback:
+            def post(inner, url, **kwargs):
+                self.assertEqual(url, "https://api.linear.app/graphql")
+                return session.post(server.make_url("/graphql"), **kwargs)
+
+        self.client = Linear(Loopback())
+
+    async def test_autonomous_start_plan_question_and_result(self):
+        self.responses.extend(
+            [
+                web.json_response(
+                    {
+                        "data": {
+                            "agentSessionCreateOnIssue": {
+                                "success": True,
+                                "agentSession": {"id": "session"},
+                            }
+                        }
+                    }
+                ),
+                web.json_response({"data": {"agentSessionUpdate": {"success": True}}}),
+                web.json_response({"data": {"agentActivityCreate": {"success": True}}}),
+                web.json_response({"data": {"agentActivityCreate": {"success": True}}}),
+            ]
+        )
+        sid = await self.client.start("token", "issue")
+        self.assertEqual(sid, "session")
+        await self.client.plan("token", sid, [("Observe", "inProgress")])
+        await self.client.publish("token", sid, "elicitation", "Continue?")
+        await self.client.publish("fresh", sid, "response", "Verified")
+        self.assertEqual(
+            [pair[0] for pair in self.requests], ["Bearer token"] * 3 + ["Bearer fresh"]
+        )
+        writes = [body["variables"]["input"] for _, body in self.requests]
+        self.assertEqual(writes[0], {"issueId": "issue"})
+        self.assertEqual(
+            writes[1], {"plan": [{"content": "Observe", "status": "inProgress"}]}
+        )
+        self.assertEqual(
+            writes[2],
+            {
+                "agentSessionId": sid,
+                "content": {"type": "elicitation", "body": "Continue?"},
+            },
+        )
+        self.assertEqual(writes[3]["content"], {"type": "response", "body": "Verified"})
+
+    async def test_partial_data_must_not_count_as_success_or_leak_errors(self):
+        self.responses.append(
+            web.json_response(
+                {
+                    "errors": [{"message": "sensitive"}],
+                    "data": {
+                        "agentSessionCreateOnIssue": {
+                            "success": True,
+                            "agentSession": {"id": "dubious"},
+                        }
+                    },
+                }
+            )
+        )
+        with self.assertRaises(ProtocolError) as caught:
+            await self.client.start("token", "issue")
+        self.assertNotIn("sensitive", str(caught.exception))
+
+    async def test_rejected_write_and_throttle_never_retry_mutations(self):
+        self.responses.extend(
+            [
+                web.json_response(
+                    {"data": {"agentActivityCreate": {"success": False}}}
+                ),
+                web.Response(status=429, headers={"Retry-After": "9"}),
+            ]
+        )
+        with self.assertRaises(ProtocolError):
+            await self.client.publish("token", "session", "response", "Done")
+        with self.assertRaises(ProtocolError) as caught:
+            await self.client.start("token", "issue")
+        self.assertEqual(caught.exception.retry_after, "9")
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_only_explicit_activity_types_cross_the_boundary(self):
+        with self.assertRaises(ValueError):
+            await self.client.publish("token", "session", "tool_call", "private")
+        self.assertFalse(self.requests)
+
+    def page(self, nodes, cursor=None, **changes):
+        record = {
+            "id": "session",
+            "issue": {"id": "issue"},
+            "appUser": {"id": "app", "organization": {"id": "workspace"}},
+            "dismissedAt": None,
+            "archivedAt": None,
+            "activities": {
+                "nodes": nodes,
+                "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+            },
+        }
+        record.update(changes)
+        self.responses.append(web.json_response({"data": {"agentSession": record}}))
+
+    def prompt(self, key, user="operator", stop=False, second=10):
+        return {
+            "id": key,
+            "createdAt": f"2026-01-01T00:00:{second:02d}Z",
+            "signal": "stop" if stop else None,
+            "user": {"id": user, "active": True, "app": False},
+            "content": {"__typename": "AgentActivityPromptContent", "body": "proceed"},
+        }
+
+    async def poll(self, **options):
+        return await self.client.prompts(
+            "token",
+            workspace="workspace",
+            app="app",
+            session="session",
+            issue="issue",
+            actor="operator",
+            **options,
+        )
+
+    async def test_stop_preempts_stale_work_across_pages(self):
+        self.page(
+            [
+                self.prompt("next"),
+                self.prompt("ignore", "stranger"),
+            ],
+            "cursor",
+        )
+        self.page([self.prompt("stop", stop=True), self.prompt("stale")])
+        prompts = await self.poll()
+        self.assertEqual(
+            [(p.id, p.stop) for p in prompts], [("stop", True), ("next", False)]
+        )
+        self.assertEqual(self.requests[1][1]["variables"]["after"], "cursor")
+
+    async def test_scope_changes_never_admit_a_prompt(self):
+        for change in (
+            {"id": "unexpected"},
+            {"appUser": {"id": "another", "organization": {"id": "workspace"}}},
+            {"appUser": {"id": "app", "organization": {"id": "another"}}},
+            {"issue": {"id": "another"}},
+            {"dismissedAt": "yesterday"},
+            {"archivedAt": "today"},
+        ):
+            with self.subTest(change=change):
+                self.page([self.prompt("next")], **change)
+                with self.assertRaises(ProtocolError):
+                    await self.poll()
+
+    async def test_page_loop_cannot_return_a_partial_history(self):
+        self.page([self.prompt("last")], "same")
+        self.page([self.prompt("last")], "same")
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+        self.assertEqual(len(self.requests), 2)
+
+    async def test_stop_does_not_wait_for_older_pages(self):
+        self.page([self.prompt("stop", stop=True)], "older")
+        self.page([self.prompt("stop", stop=True), self.prompt("stale")])
+        prompts = await self.poll()
+        self.assertEqual([p.id for p in prompts], ["stop"])
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_duplicate_across_pages_returns_once(self):
+        self.page([self.prompt("newest")], "older")
+        self.page([self.prompt("newest"), self.prompt("previous")])
+        self.assertEqual([p.id for p in await self.poll()], ["previous", "newest"])
+
+    async def test_redirect_cannot_replay_a_write(self):
+        self.responses.append(
+            web.Response(status=307, headers={"Location": "/graphql"})
+        )
+        self.responses.append(
+            web.json_response({"data": {"agentActivityCreate": {"success": True}}})
+        )
+        with self.assertRaises(ProtocolError):
+            await self.client.publish("token", "session", "response", "Done")
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_reject_ambiguous_or_missing_page_metadata(self):
+        self.page(
+            [],
+            activities={
+                "nodes": [self.prompt("action")],
+                "pageInfo": {"hasNextPage": None, "endCursor": "older"},
+            },
+        )
+        self.page([])
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_malformed_activity_body_never_leaves_the_process(self):
+        self.responses.append(
+            web.json_response({"data": {"agentActivityCreate": {"success": True}}})
+        )
+        with self.assertRaises(ValueError):
+            await self.client.publish(
+                "token", "session", "response", {"raw": "private"}
+            )
+        self.assertFalse(self.requests)
+
+    async def test_inactive_and_nonhuman_senders_cannot_supply_instructions(self):
+        inactive = self.prompt("stale")
+        inactive["user"]["active"] = False
+        bot = self.prompt("peer")
+        bot["user"]["app"] = True
+        self.page([bot, inactive])
+        self.assertEqual(await self.poll(), [])
+
+    async def test_scope_change_while_paging_discards_all_prompts(self):
+        self.page([self.prompt("new")], "cursor")
+        self.page([self.prompt("old")], issue={"id": "another"})
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+
+    async def test_inverted_stop_page_fails_closed(self):
+        self.page(
+            [self.prompt("old", stop=True, second=1), self.prompt("new", second=2)]
+        )
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+
+    async def test_inverted_order_across_pages_fails_closed(self):
+        self.page([self.prompt("old", second=1)], "more")
+        self.page([self.prompt("latest", second=2)])
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+
+    async def test_limit_never_returns_partial_instructions(self):
+        for index in range(20):
+            self.page([self.prompt(str(index))], f"cursor-{index}")
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+        self.assertEqual(len(self.requests), 20)
+
+    async def test_reconciled_boundary_skips_older_pages(self):
+        self.page([self.prompt("new"), self.prompt("known")], "more")
+        self.page([self.prompt("stale")])
+        prompts = await self.poll(reconciled="known")
+        self.assertEqual([p.id for p in prompts], ["new"])
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_explicit_recovery_scan_after_extended_downtime(self):
+        for index in range(20):
+            self.page([self.prompt(str(index))], f"cursor-{index}")
+        self.page([self.prompt("oldest")])
+        prompts = await self.poll(page_limit=21)
+        self.assertEqual(
+            [p.id for p in prompts], ["oldest", *[str(i) for i in reversed(range(20))]]
+        )
