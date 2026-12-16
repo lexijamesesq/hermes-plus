@@ -130,6 +130,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
+            if case == "limited-create":
+                return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
                 "interrupted",
                 "notice-retry",
@@ -179,6 +181,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-result-throttled":
                     return web.Response(status=429, headers={"Retry-After": "120"})
                 return web.json_response({"errors": [{"message": "read unavailable"}]})
+            if (
+                case.startswith("lost-result-outage")
+                and sum("query Readback" in r["query"] for r in records) <= 3
+            ):
+                return web.Response(status=503)
             question = body["variables"]["kind"] == "elicitation"
             data = {
                 "agentSession": {
@@ -235,12 +242,26 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-completion-stop":
                     prompts.insert(0, prompt("stop", True))
         else:
+            if case == "access-denied" or (
+                case == "access-renewed"
+                and request.headers.get("Authorization") == "Bearer synthetic"
+            ):
+                return web.Response(status=401)
+            if (
+                case == "access-transient"
+                and sum("query Read(" in r["query"] for r in records) == 1
+            ):
+                return web.Response(status=503)
             data = {
                 "agentSession": {
                     "id": "chat",
                     "appUser": owner,
                     "issue": {"id": "issue"},
-                    "dismissedAt": None,
+                    "dismissedAt": "2026-01-01T00:00:00Z"
+                    if case == "access-dismissed"
+                    else False
+                    if case == "access-malformed"
+                    else None,
                     "archivedAt": None,
                     "activities": {
                         "nodes": prompts,
@@ -307,7 +328,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         return subprocess.CompletedProcess(
                             command, 1, '{"success":true}', ""
                         )
-                skipped = case == "notice-retry" and len(notices) == 1
+                skipped = (
+                    case == "notice-retry" or case.startswith("lost-result-outage")
+                ) and len(notices) == 1
                 return subprocess.CompletedProcess(
                     command, 0, json.dumps({"success": True, "skipped": skipped}), ""
                 )
@@ -378,6 +401,29 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await make().poll()
                 assert not records
                 await adapter.disconnect()
+                return
+            if case == "limited-create":
+                real_sleep = asyncio.sleep
+                elapsed = 0.0
+
+                async def advance_clock(delay: float) -> None:
+                    nonlocal elapsed
+                    if asyncio.current_task() is adapter.listener:
+                        elapsed += delay
+                        assert elapsed <= 60, "Linear blocked the independent notice"
+                        await real_sleep(0)
+                    else:
+                        await real_sleep(delay)
+
+                with patch("asyncio.sleep", advance_clock):
+                    assert await adapter.connect()
+                    assert adapter.listener is not None
+                    await asyncio.wait_for(adapter.listener, timeout=5)
+                await adapter.disconnect()
+                assert len(notices) == 1
+                assert (
+                    sum("agentSessionCreateOnIssue" in r["query"] for r in records) == 1
+                )
                 return
             if case == "start-loop":
                 assert await adapter.connect()
@@ -557,6 +603,52 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     user_id="other",
                     message_id="untrusted",
                 )
+                await adapter.disconnect()
+                return
+            if case.startswith("access-"):
+                import time
+
+                base = time.time()
+                if case == "access-missing":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                for offset in (0, 70, 140):
+                    if offset and case == "access-renewed":
+                        os.environ["LINEAR_AGENT_TOKEN"] = "restored"
+                    with patch("time.time", return_value=base + offset):
+                        try:
+                            await adapter.poll()
+                        except Exception as error:
+                            assert type(error).__name__ in {
+                                "ProtocolError",
+                                "AccessDenied",
+                                "SessionClosed",
+                            }
+                    if offset == 0:
+                        assert not notices
+                    await adapter.disconnect()
+                    adapter = make()
+                assert not delivered
+                if case in {"access-denied", "access-missing"}:
+                    assert len(notices) == 1 and "access" in notices[0]
+                    await adapter.poll()
+                    assert len(notices) == 1
+                    return
+                if case == "access-malformed":
+                    assert (
+                        adapter.store.get("run")["phase"] == "waiting" and not delivered
+                    )
+                    return
+                if case == "access-dismissed":
+                    assert adapter.store.get("run")["phase"] == "stopped"
+                    assert not notices
+                    return
+                assert not notices
+                prompts.append(prompt("answer"))
+                await adapter.poll()
+                async with asyncio.timeout(3):
+                    while not delivered:
+                        await asyncio.sleep(0.01)
+                assert len(delivered) == 1
                 await adapter.disconnect()
                 return
             if case == "waiting-restore":
@@ -813,6 +905,27 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 else:
                     raise AssertionError("Expected an ambiguous response")
+                if case.startswith("lost-result-outage"):
+                    import time
+
+                    base = time.time()
+                    for offset in (0, 70, 140, 210, 450):
+                        if case.endswith("restart"):
+                            await adapter.disconnect()
+                            adapter = make()
+                        with patch("time.time", return_value=base + offset):
+                            await adapter.poll()
+                        assert len(notices) == int(offset >= 140)
+                        if offset == 210:
+                            assert (
+                                sum("query Readback" in r["query"] for r in records)
+                                == 3
+                            )
+                    assert adapter.store.get("run")["phase"] == "done"
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    assert len(delivered) == 1
+                    await adapter.disconnect()
+                    return
                 if case.startswith("lost-result-hold-"):
                     import time
 
@@ -1044,6 +1157,15 @@ if __name__ == "__main__":
         "lost-completion-stop",
         "lost-completion-stale",
         "lost-result",
+        "access-denied",
+        "access-missing",
+        "access-malformed",
+        "access-dismissed",
+        "access-renewed",
+        "access-transient",
+        "limited-create",
+        "lost-result-outage",
+        "lost-result-outage-restart",
         "lost-result-hold-expired",
         "lost-result-hold-drift",
         "lost-result-transient",

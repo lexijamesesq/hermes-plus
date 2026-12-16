@@ -67,6 +67,7 @@ async def notify(store: "PluginState", target: str, phase: str) -> bool:
     if isinstance(until, (float, int)) and now < until <= now + 300:
         return False
     reason = {
+        "refused": "Linear access could not be restored. Check the app grant and credentials.",
         "opening": "Linear did not confirm whether the session opened.",
         "planning": "The plan update could not be verified.",
         "completing": "Linear did not confirm the plan completion update.",

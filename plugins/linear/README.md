@@ -78,8 +78,10 @@ polling, records `needs_review` and emits a warning. Check the provider and
 local work before intervening. Expiry cannot terminate external tasks.
 A fresh adapter or changed token requires a new actor and issue check.
 A missing credential or failed recheck during work places it under manual
-review. While waiting for an answer, a missing credential pauses requests.
-Polling can resume when the credential returns within the deadline.
+review. While idle, the adapter checks for a restored credential after a
+missing token or an HTTP 401 or 403 on a read. If access is still missing or
+refused after two minutes, the adapter requests review. A verified dismissal
+or archive ends the session quietly when cancellation succeeds.
 Incomplete verification reads before work starts back off. A confirmed identity mismatch or
 archived issue ends the request before session creation.
 
@@ -122,8 +124,11 @@ from that app on the same session. A confirmed question resumes polling. A
 confirmed result with a matching local confirmation settles the handoff,
 even if the receipt was lost. A nonfinal response cannot settle a turn. Neither
 path repeats a mutation. Up to three reads, normally at least a minute apart,
-survive a restart. A missing session ID cannot be recovered by guessing which
-conversation belongs to this request.
+survive a restart. If notice delivery fails, the adapter checks for a final
+result again when delivery is due and the provider allows another read.
+This check cannot restart work. A missing session ID cannot be recovered by guessing which
+conversation belongs to this request. A rate limit on opening a session
+does not delay the independent notice.
 
 ### When automatic recovery cannot decide
 

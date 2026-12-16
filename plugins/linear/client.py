@@ -82,6 +82,30 @@ class ProtocolError(Exception):
         return 60
 
 
+class AccessDenied(ProtocolError):
+    """A read was explicitly refused. Revalidate before resuming."""
+
+
+class SessionClosed(ProtocolError):
+    """The verified session was dismissed or archived."""
+
+
+def _check_status(record: dict[str, Any]) -> None:
+    closed = False
+    for stamp in (record["dismissedAt"], record["archivedAt"]):
+        if stamp is None:
+            continue
+        try:
+            parsed = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError) as error:
+            raise ProtocolError("Invalid session timestamp") from error
+        if parsed.tzinfo is None:
+            raise ProtocolError("Missing session time zone")
+        closed = True
+    if closed:
+        raise SessionClosed("Linear session closed")
+
+
 class Linear:
     def __init__(self, session: ClientSession):
         self.session = session
@@ -97,6 +121,10 @@ class Linear:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
+                if response.status in (401, 403) and query in (READ, READBACK, VERIFY):
+                    raise AccessDenied(
+                        "Linear refused access", response.headers.get("Retry-After")
+                    )
                 if response.status != 200:
                     raise ProtocolError(
                         f"Linear HTTP {response.status}",
@@ -192,12 +220,11 @@ class Linear:
                 and owner["id"] == app
                 and owner["organization"]["id"] == workspace
                 and record["issue"]["id"] == issue
-                and record["dismissedAt"] is None
-                and record["archivedAt"] is None
                 and isinstance(nodes, list)
             )
             if not scoped:
                 return False
+            _check_status(record)
             if plan_status is not None:
                 plan = record["plan"]
                 return (
@@ -254,10 +281,9 @@ class Linear:
                     or record["issue"]["id"] != issue
                     or owner["id"] != app
                     or owner["organization"]["id"] != workspace
-                    or record["dismissedAt"] is not None
-                    or record["archivedAt"] is not None
                 ):
                     raise ProtocolError("Conversation is no longer active or in scope")
+                _check_status(record)
                 activities = record["activities"]
                 nodes = activities["nodes"]
                 if not isinstance(nodes, list):
