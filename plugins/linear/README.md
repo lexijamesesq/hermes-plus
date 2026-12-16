@@ -68,11 +68,17 @@ after 24 hours. Once a prompt arrives, the agent has at most 15 minutes to
 confirm. Both deadlines survive a restart. Expiry or a settings change stops
 polling, records `needs_review` and emits a warning. Check the provider and
 local work before intervening. Expiry cannot terminate external tasks.
-Incomplete verification reads back off. A confirmed identity mismatch or
+A fresh adapter or changed token requires a new actor and issue check.
+A missing credential or failed recheck during work places it under manual
+review. While waiting for an answer, a missing credential pauses requests.
+Polling can resume when the credential returns within the deadline.
+Incomplete verification reads before work starts back off. A confirmed identity mismatch or
 archived issue ends the request before session creation.
 
-Stop signals request
-local cancellation. They cannot reverse a completed action or prevent a write
+A Stop requests local cancellation. During an active turn, losing the
+original answer, receiving multiple answers, a settings change or an expired
+deadline also triggers a cancellation request before polling ends.
+Cancellation requests cannot reverse a completed action or prevent a write
 already in flight. A Stop, a changed answer or multiple replies can leave the
 issue needing human attention. The pilot does not accept delegation.
 

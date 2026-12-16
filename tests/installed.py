@@ -65,6 +65,7 @@ async def run(home, case, *, archive: Path | None = None):
 
     records = []
     prompts = []
+    archived = False
 
     async def service(request):
         body = await request.json()
@@ -81,13 +82,17 @@ async def run(home, case, *, archive: Path | None = None):
         if case == "wrong-workspace":
             owner["organization"]["id"] = "other"
         if "viewer" in query:
-            if case == "incomplete" and len(records) == 1:
+            if (case == "incomplete" and len(records) == 1) or request.headers.get(
+                "Authorization"
+            ) == "Bearer unavailable":
                 return web.json_response({"data": {"viewer": None, "issue": None}})
             data = {
-                "viewer": owner,
+                "viewer": dict(owner, id="other")
+                if request.headers.get("Authorization") == "Bearer swapped"
+                else owner,
                 "issue": {
                     "id": "other" if case == "wrong-issue" else "issue",
-                    "archivedAt": None,
+                    "archivedAt": "2026-01-02T00:00:00Z" if archived else None,
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
@@ -161,9 +166,11 @@ async def run(home, case, *, archive: Path | None = None):
             delivered = []
             cancelled = asyncio.Event()
 
+            blocked = case.startswith("active-")
+
             async def handler(event):
                 delivered.append(event)
-                if case == "active-stop":
+                if blocked:
                     try:
                         await asyncio.Event().wait()
                     except asyncio.CancelledError:
@@ -280,6 +287,37 @@ async def run(home, case, *, archive: Path | None = None):
                 )
                 await adapter.disconnect()
                 return
+            if case == "waiting-restore":
+                await adapter.poll()
+                os.environ["LINEAR_AGENT_TOKEN"] = "unavailable"
+                try:
+                    await adapter.poll()
+                except Exception as error:
+                    assert type(error).__name__ == "ProtocolError"
+                else:
+                    raise AssertionError("Expected incomplete verification")
+                os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
+                archived = True
+                prompts.append(prompt("answer"))
+                await adapter.poll()
+                await asyncio.sleep(0.05)
+                assert not delivered, "Restored credential admitted an archived issue"
+                await adapter.disconnect()
+                return
+            if case == "waiting-recovery":
+                del os.environ["LINEAR_AGENT_TOKEN"]
+                before = len(records)
+                await adapter.poll()
+                assert len(records) == before
+                os.environ["LINEAR_AGENT_TOKEN"] = "restored"
+            if case == "swapped-start":
+                os.environ["LINEAR_AGENT_TOKEN"] = "swapped"
+                prompts.append(prompt("answer"))
+                await adapter.poll()
+                await asyncio.sleep(0.05)
+                assert not delivered, "Unverified actor dispatched a turn"
+                await adapter.disconnect()
+                return
             prompts.append(prompt("answer"))
             await adapter.poll()
             await adapter.poll()
@@ -313,7 +351,34 @@ async def run(home, case, *, archive: Path | None = None):
                 assert len(records) == before
                 await restarted.disconnect()
                 return
-            if case == "active-stop":
+            if blocked:
+                if case == "active-extra":
+                    prompts.insert(0, prompt("clarification"))
+                elif case == "active-edit":
+                    prompts[0]["content"]["body"] = "PRIVATE_EDIT"
+                elif case == "active-missing":
+                    prompts.clear()
+                elif case == "active-rotation":
+                    os.environ["LINEAR_AGENT_TOKEN"] = "swapped"
+                elif case == "active-key-loss":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                elif case == "active-incomplete":
+                    os.environ["LINEAR_AGENT_TOKEN"] = "unavailable"
+                    try:
+                        await adapter.poll()
+                    except Exception as error:
+                        assert type(error).__name__ == "ProtocolError"
+                    else:
+                        raise AssertionError("Expected incomplete verification")
+                    os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
+                elif case == "active-timeout":
+                    import time
+
+                    with patch("time.time", return_value=time.time() + 3600):
+                        await adapter.poll()
+                if case != "active-stop":
+                    await adapter.poll()
+                    await asyncio.wait_for(cancelled.wait(), timeout=3)
                 prompts.insert(0, prompt("stop", True))
                 await adapter.poll()
                 await asyncio.wait_for(cancelled.wait(), timeout=3)
@@ -323,6 +388,20 @@ async def run(home, case, *, archive: Path | None = None):
                 return
             if case != "gateway":
                 assert tool("confirm", **source)
+            if case == "valid-rotation":
+                os.environ["LINEAR_AGENT_TOKEN"] = "rotated"
+                before = len(records)
+                await adapter.poll()
+                assert "viewer" in records[before]["query"]
+            if case == "swapped-finish":
+                os.environ["LINEAR_AGENT_TOKEN"] = "swapped"
+                before = len(records)
+                await adapter.poll()
+                assert not any("mutation" in r["query"] for r in records[before:]), (
+                    "Unverified actor wrote to Linear"
+                )
+                await adapter.disconnect()
+                return
             if case == "drift":
                 config["plugins"]["entries"]["linear"]["settings"]["outcome"] = (
                     "Different outcome"
@@ -362,6 +441,18 @@ if __name__ == "__main__":
         "timeout",
         "drift",
         "active-stop",
+        "active-extra",
+        "active-edit",
+        "active-missing",
+        "active-timeout",
+        "active-rotation",
+        "active-key-loss",
+        "active-incomplete",
+        "waiting-recovery",
+        "waiting-restore",
+        "swapped-start",
+        "swapped-finish",
+        "valid-rotation",
         "normal",
         "wrong-app",
         "wrong-issue",

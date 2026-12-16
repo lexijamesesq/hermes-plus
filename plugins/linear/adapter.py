@@ -28,6 +28,7 @@ class Sessions(BasePlatformAdapter):
         self.current_settings = settings
         self.settings = settings()
         self.key = binding(self.settings)
+        self._verified_digest: bytes | None = None
         self.listener = None
 
     async def connect(self, *, is_reconnect=False):
@@ -81,13 +82,32 @@ class Sessions(BasePlatformAdapter):
                 delay = min(delay, max(0, pending["deadline"] - time.time()))
             await asyncio.sleep(delay)
 
-    def still_valid(self, run):
+    async def hold(self, run: dict[str, object], *, stopped: bool = False) -> None:
+        """Withdraw confirmation authority before cancelling a local turn."""
+        self.store.set("run", dict(run, phase="stopped" if stopped else "needs_review"))
+        if run.get("phase") == "working":
+            sid, prompt = run["session"], run["prompt"]
+            if not isinstance(sid, str) or not isinstance(prompt, str):
+                raise ValueError("Invalid local Linear turn identity")
+            source = self.build_source(
+                chat_id=sid,
+                chat_type="dm",
+                user_id=self.settings["operator"],
+                message_id=prompt,
+            )
+            await self.cancel_session_processing(build_session_key(source))
+
+    async def still_valid(self, run):
+        try:
+            current = binding(self.current_settings())
+        except ValueError:
+            current = None
         if (
             time.time() >= run["deadline"]
-            or binding(self.current_settings()) != self.key
+            or current != self.key
             or run["binding"] != self.key
         ):
-            self.store.set("run", dict(run, phase="needs_review"))
+            await self.hold(run)
             log.warning(
                 "Linear pilot deadline expired or settings changed. Reconcile the conversation before proceeding."
             )
@@ -106,13 +126,40 @@ class Sessions(BasePlatformAdapter):
             run = self.store.get("run")
             if run is not None and (run["phase"] not in ("waiting", "working")):
                 return
-            if not self.still_valid(run or request):
+            if not await self.still_valid(run or request):
                 return
             token = get_scoped_secret("LINEAR_AGENT_TOKEN")
             if not token:
+                self._verified_digest = None
+                if run and run["phase"] == "working":
+                    await self.hold(run)
+                    log.warning(
+                        "Linear credential lost during work. Reconcile before restarting."
+                    )
                 return
             async with aiohttp.ClientSession() as http:
                 api = Linear(http)
+                digest = hashlib.sha256(token.encode()).digest()
+                if self._verified_digest != digest:
+                    self._verified_digest = None
+                    cfg = self.settings
+                    try:
+                        verified = await api.verify(
+                            token, cfg["workspace"], cfg["app"], cfg["issue"]
+                        )
+                    except ProtocolError:
+                        if run and run["phase"] == "working":
+                            await self.hold(run)
+                        raise
+                    if not verified:
+                        await self.hold(run or request)
+                        log.error(
+                            "Linear actor or issue mismatch. Reconcile before restarting."
+                        )
+                        return
+                    self._verified_digest = digest
+                    if not await self.still_valid(run or request):
+                        return
                 if run is None:
                     await self.start_conversation(api, token, request)
                 else:
@@ -120,25 +167,17 @@ class Sessions(BasePlatformAdapter):
 
     async def start_conversation(self, api, token, request):
         cfg = self.settings
-        if not await api.verify(token, cfg["workspace"], cfg["app"], cfg["issue"]):
-            self.store.set("run", {"binding": self.key, "phase": "refused"})
-            log.error(
-                "Linear session request refused. Verify the configured identity and issue."
-            )
-            return
         # Persist intent before each remote effect. A lost response requires inspection.
-        if not self.still_valid(request):
-            return
         run = dict(request, phase="opening")
         self.store.set("run", run)
         sid = await api.start(token, cfg["issue"])
         run.update(session=sid, phase="planning")
         self.store.set("run", run)
-        if not self.still_valid(run):
+        if not await self.still_valid(run):
             return
         await api.plan(token, sid, [(cfg["plan"], "inProgress")])
         self.store.set("run", dict(run, phase="asking"))
-        if not self.still_valid(run):
+        if not await self.still_valid(run):
             return
         await api.publish(token, sid, "elicitation", cfg["question"])
         self.store.set("run", dict(run, phase="waiting"))
@@ -158,31 +197,24 @@ class Sessions(BasePlatformAdapter):
         cfg = self.settings
         sid = run["session"]
         prompts = await self.prompts(api, token, sid)
-        if not self.still_valid(run):
+        if not await self.still_valid(run):
             return
         if not prompts:
             if run["phase"] == "working":
-                self.store.set("run", dict(run, phase="needs_review"))
+                await self.hold(run)
             return
-        source = self.build_source(
-            chat_id=sid,
-            chat_type="dm",
-            user_id=cfg["operator"],
-            message_id=prompts[-1].id,
-        )
         if any(p.stop for p in prompts):
-            self.store.set("run", dict(run, phase="stopped"))
-            await self.cancel_session_processing(build_session_key(source))
+            await self.hold(run, stopped=True)
             return
         if len(prompts) != 1:
-            self.store.set("run", dict(run, phase="needs_review"))
+            await self.hold(run)
             return
         prompt = prompts[0]
         fingerprint = hashlib.sha256(prompt.body.encode()).hexdigest()
         if run["phase"] == "working" and (
             run["prompt"] != prompt.id or run["fingerprint"] != fingerprint
         ):
-            self.store.set("run", dict(run, phase="needs_review"))
+            await self.hold(run)
             return
         key = Activity(cfg["workspace"], cfg["app"], sid, prompt.id)
         ledger = await asyncio.to_thread(Receipts, self.store.data_dir)
@@ -204,12 +236,18 @@ class Sessions(BasePlatformAdapter):
 
             await asyncio.to_thread(ledger.dispatch, key, reserve)
             if self.store.get("run")["phase"] != "working":
-                self.store.set("run", dict(run, phase="needs_review"))
+                await self.hold(run)
                 return
             context = (
                 f"Linear issue {cfg['issue']}. Plan: {cfg['plan']}\nQuestion: {cfg['question']}\n"
                 f"Only call linear_session_confirm after verifying this outcome: {cfg['outcome']}. "
                 "Ordinary replies stay private."
+            )
+            source = self.build_source(
+                chat_id=sid,
+                chat_type="dm",
+                user_id=cfg["operator"],
+                message_id=prompt.id,
             )
             await self.handle_message(
                 MessageEvent(
@@ -225,10 +263,10 @@ class Sessions(BasePlatformAdapter):
             await api.plan(token, sid, [(cfg["plan"], "completed")])
             # A Stop or correction can arrive during the plan mutation.
             latest = await self.prompts(api, token, sid)
-            if not self.still_valid(run):
+            if not await self.still_valid(run):
                 return
             if latest != prompts:
-                self.store.set("run", dict(run, phase="needs_review"))
+                await self.hold(run)
                 return
             await api.publish(token, sid, "response", cfg["outcome"])
 
