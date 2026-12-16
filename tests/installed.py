@@ -59,6 +59,7 @@ async def run(home, case):
 
     records = []
     prompts = []
+    archived = False
 
     async def service(request):
         body = await request.json()
@@ -85,7 +86,7 @@ async def run(home, case):
                 else owner,
                 "issue": {
                     "id": "other" if case == "wrong-issue" else "issue",
-                    "archivedAt": None,
+                    "archivedAt": "2026-01-02T00:00:00Z" if archived else None,
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
@@ -280,6 +281,23 @@ async def run(home, case):
                 )
                 await adapter.disconnect()
                 return
+            if case == "waiting-restore":
+                await adapter.poll()
+                os.environ["LINEAR_AGENT_TOKEN"] = "unavailable"
+                try:
+                    await adapter.poll()
+                except Exception as error:
+                    assert type(error).__name__ == "ProtocolError"
+                else:
+                    raise AssertionError("Expected incomplete verification")
+                os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
+                archived = True
+                prompts.append(prompt("answer"))
+                await adapter.poll()
+                await asyncio.sleep(0.05)
+                assert not delivered, "Restored credential admitted an archived issue"
+                await adapter.disconnect()
+                return
             if case == "waiting-recovery":
                 del os.environ["LINEAR_AGENT_TOKEN"]
                 before = len(records)
@@ -425,6 +443,7 @@ if __name__ == "__main__":
         "active-key-loss",
         "active-incomplete",
         "waiting-recovery",
+        "waiting-restore",
         "swapped-start",
         "swapped-finish",
         "valid-rotation",

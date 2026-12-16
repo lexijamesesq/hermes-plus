@@ -141,6 +141,7 @@ class Sessions(BasePlatformAdapter):
                 api = Linear(http)
                 digest = hashlib.sha256(token.encode()).digest()
                 if self._verified_digest != digest:
+                    self._verified_digest = None
                     cfg = self.settings
                     try:
                         verified = await api.verify(
