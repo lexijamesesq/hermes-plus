@@ -602,14 +602,27 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
 
                 if case == "gateway-denied":
                     os.environ["LINEARSESSIONS_ALLOWED_USERS"] = "unrelated"
-                if case in {"gateway-stop", "gateway-denied", "gateway-storage"}:
+                if case in {"gateway-stop", "gateway-denied"} or case.startswith(
+                    "gateway-storage"
+                ):
                     prompts.insert(0, prompt("stop", True))
                 if case == "gateway-edit":
                     prompts[0]["content"]["body"] = "PRIVATE_EDIT"
-                if case == "gateway-storage":
-                    with patch.object(
-                        adapter.store, "set", side_effect=OSError("PRIVATE_DISK")
-                    ):
+                if case.startswith("gateway-storage"):
+                    save = adapter.store.set
+
+                    def fail_save(name: str, value: Any) -> None:
+                        if case == "gateway-storage-read":
+                            raise RuntimeError("PRIVATE_BAD_JSON")
+                        if (
+                            case == "gateway-storage-final"
+                            and value.get("phase") != "stopped"
+                        ):
+                            save(name, value)
+                            return
+                        raise OSError("PRIVATE_DISK")
+
+                    with patch.object(adapter.store, "set", side_effect=fail_save):
                         await adapter.poll()
                         assert len(notices) == 1 and "storage" in notices[0]
                         await adapter.poll()
@@ -991,6 +1004,8 @@ if __name__ == "__main__":
         "gateway-stop",
         "gateway-denied",
         "gateway-storage",
+        "gateway-storage-read",
+        "gateway-storage-final",
         "gateway-edit",
         "gateway-expiry",
         "start-loop",

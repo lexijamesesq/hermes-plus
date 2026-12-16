@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_state import PluginState
 
 log = logging.getLogger(__name__)
+# Hermes wraps failures to parse the existing state during set() in RuntimeError.
+STATE_ERRORS = (OSError, ValueError, RuntimeError)
 
 
 class StopRequest(MessageEvent):
@@ -127,14 +129,18 @@ class Sessions(BasePlatformAdapter):
         self.cancellation.pending = dict(run, phase="needs_review")
         try:
             self.store.set("run", self.cancellation.pending)
-        except (OSError, ValueError):
+        except STATE_ERRORS:
             await self.interrupt_turn()
             await self.warn_unsaved()
             return
-        self.cancellation.pending = None
         accepted = await self.interrupt_turn()
         if stopped and accepted:
-            self.store.set("run", dict(run, phase="stopped"))
+            try:
+                self.store.set("run", dict(run, phase="stopped"))
+            except STATE_ERRORS:
+                await self.warn_unsaved()
+                return
+        self.cancellation.pending = None
 
     async def warn_unsaved(self) -> None:
         """Storage itself failed. Use the independent route without requiring a state write."""
@@ -234,7 +240,7 @@ class Sessions(BasePlatformAdapter):
                             time.time() + guard.retry_at - time.monotonic(),
                         )
                     guard.pending = None
-                except (OSError, ValueError):
+                except STATE_ERRORS:
                     await self.warn_unsaved()
                     return
             run = self.store.get("run")
