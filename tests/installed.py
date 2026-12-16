@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import shutil
+import tarfile
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -15,13 +16,18 @@ from aiohttp.test_utils import TestServer
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def run(home, case):
+async def run(home, case, *, archive: Path | None = None):
     os.environ.update(
         HERMES_HOME=str(home),
         LINEARSESSIONS_ALLOWED_USERS="operator",
         LINEAR_AGENT_TOKEN="synthetic",
     )
-    shutil.copytree(ROOT / "plugins/linear", home / "plugins/linear")
+    if archive is None:
+        shutil.copytree(ROOT / "plugins/linear", home / "plugins/linear")
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            package.extractall(home, filter="data")
+        assert (home / "plugins/linear/LICENSE").stat().st_size > 0
     config = {
         "plugins": {
             "enabled": ["linear"],
@@ -375,9 +381,10 @@ if __name__ == "__main__":
         for case in cases:
             subprocess.run([sys.executable, __file__, case], check=True, timeout=40)
             print(f"{case} passed", flush=True)
-    elif sys.argv[1] in cases:
+    elif sys.argv[1] in cases and len(sys.argv) in (2, 3):
+        archive = Path(sys.argv[2]) if len(sys.argv) == 3 else None
         with tempfile.TemporaryDirectory() as directory:
-            asyncio.run(run(Path(directory), sys.argv[1]))
+            asyncio.run(run(Path(directory), sys.argv[1], archive=archive))
             from gateway.status import flush_runtime_status
 
             assert flush_runtime_status()

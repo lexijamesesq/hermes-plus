@@ -80,18 +80,12 @@ caller's object store. Distinguish source tests from actual installed-agent proo
 
 ## hermes-plus
 
-Develop independent Python plugins for Hermes Agent. Keep installation-specific
-credentials, role policy and deployment configuration outside this repository.
+Read [the architecture](ARCHITECTURE.md) and [contributor workflow](CONTRIBUTING.md)
+before planning changes. Preserve the public Python plugin boundary. Keep
+deployment policy, credentials and topology outside the repository.
 
-## Setup and checks
-
-Start with the hook setup above. Run `pre-commit run --all-files` for the
-repository baseline. Run the Linear client and receipt suite from the root README.
-The Linear plugin README covers the installed tests in a disposable runtime.
-
-## CI and conventions
-
-The shared CI workflow checks pull requests. Exercise each plugin through its
-public interface in an isolated Hermes home with synthetic identities. Include
-a failing control for each new behavior. Test the installed release separately
-before claiming compatibility. Use documented Hermes extension points.
+Before publishing, record the failing control, passing behavior, exact candidate,
+independent engineer’s challenge, findings and revalidation. A maintainer arranges
+this review before opening a PR. Automated PR review comes afterward. Never
+describe self-review, a repeated test command or hosted checks as that challenge.
+Follow the contributor guide for the local suite and committed package proof.

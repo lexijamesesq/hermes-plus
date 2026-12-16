@@ -1,0 +1,70 @@
+# Contributing to hermes-plus
+
+Start with the [design questions](ARCHITECTURE.md). For a proposed change,
+describe the user outcome, what Hermes already supplies, one way the change
+could fail, how to prove success and how to undo it. Agree on new plugins,
+breaking changes and changes to supported versions with the maintainer first.
+
+## Local development
+
+Use Git 2.39 or newer, Make and a Docker engine running Linux containers. On macOS with
+OrbStack, select it for this shell with `export DOCKER_CONTEXT=orbstack`.
+The Makefile pins the development image by digest. The first pull needs a
+network connection. Tests run with networking disabled except for loopback.
+Use only synthetic identities and disposable profiles.
+
+| Command | What it proves |
+| --- | --- |
+| `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
+| `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
+| `make verify` | Both local suites pass. |
+| `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
+| `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
+
+Use the standard library’s `unittest` for focused behavior and isolated
+processes for Hermes scenarios that share global registries. Keep external
+services at the HTTP boundary. Exercise real gateway and storage interfaces.
+Reserve live checks for a disposable, separately authorized environment.
+
+## Before opening a pull request
+
+1. Write the smallest test that fails for the intended reason on the previous
+   version. For a defect, reproduce the user-visible failure. A broken import
+   or fixture proves nothing. For documentation, follow the instructions from
+   a clean checkout.
+2. Make the test pass, then simplify. Annotate Python interfaces, validate
+   outside data before decisions and keep blocking work off the event loop.
+   Include denial, interruption and privacy cases where relevant. Keep
+   examples free of secrets and deployment-specific names.
+3. Run the focused test and its surrounding suite. Run `make verify` for
+   runtime changes. Run the repository hooks, including
+   `pre-commit run --all-files`. Commit the candidate and run `make consumer`
+   for packaging, runtime or installation changes. Check the working tree is clean.
+4. Have a non-author engineer challenge the design and independently exercise
+   the candidate against the original outcome. Give them the exact revision,
+   scope and constraints. Ask for a counterexample beyond your own tests.
+   Resolve findings and have them recheck the corrected revision. Maintainers
+   arrange this step before publication and help contributors obtain it.
+5. In the PR verification section, give the revision, failing control, commands
+   and results, independent reviewer and evidence, remaining gaps and rollback
+   limits. Repeat affected checks and review after changes. Never publish tokens,
+   private conversations or raw sensitive logs.
+
+Open a public issue to discuss a contribution. The maintainer integrates
+external contributions on a repository branch after review. The shared
+workflow accepts same-repository heads. Report vulnerabilities
+[privately](SECURITY.md).
+
+## Hosted checks
+
+The shared workflow owns scanning, classification and PR review. Functional
+changes also run Package Validation against its authenticated head in an
+isolated read-only job. Mechanical and documentation changes skip that job.
+The local suites remain the developer’s responsibility. Hosted review is
+the final check after independent validation.
+
+## Release responsibility
+
+The [release checklist](RELEASING.md) applies to the complete plugin,
+including previously merged changes. Passing an individual PR does not
+establish compatibility or authorize publication.

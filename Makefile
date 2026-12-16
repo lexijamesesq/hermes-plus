@@ -1,0 +1,27 @@
+HERMES := nousresearch/hermes-agent:v1.0.2@sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a
+RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+	--mount "type=bind,source=$(CURDIR)/tests,target=/work/tests,readonly" \
+	--workdir /work --env PYTHONDONTWRITEBYTECODE=1 --entrypoint python
+
+SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
+
+.PHONY: verify unit installed package consumer
+verify: unit installed
+
+unit:
+	$(RUN) $(SOURCE) --env PYTHONPATH=/work/plugins $(HERMES) -m unittest discover -s tests -v
+
+installed:
+	$(RUN) $(SOURCE) --env PYTHONPATH=/opt/hermes $(HERMES) tests/installed.py
+
+# Package only committed plugin files. A consumer has no source checkout.
+package:
+	mkdir -p dist
+	git show HEAD:LICENSE > dist/LICENSE
+	git archive --format=tar.gz --prefix=plugins/linear/ --add-file=dist/LICENSE \
+		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
+
+consumer: package
+	$(RUN) --env PYTHONPATH=/opt/hermes \
+		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+		$(HERMES) tests/installed.py gateway /work/linear.tar.gz
