@@ -10,7 +10,7 @@ RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privi
 
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 
-.PHONY: verify unit installed package consumer
+.PHONY: verify unit installed package consumer typecheck
 verify: unit installed typecheck
 
 unit:
@@ -31,7 +31,6 @@ consumer: package
 		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
 		$(HERMES) tests/installed.py gateway /work/linear.tar.gz
 
-.PHONY: typecheck
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \
 	$(RUN) $(SOURCE) "$$image" -m mypy --cache-dir=/tmp/mypy --follow-imports=silent --strict plugins tests

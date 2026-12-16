@@ -57,6 +57,14 @@ class Sessions(BasePlatformAdapter):
             with suppress(asyncio.CancelledError):
                 await self.listener
             self.listener = None
+        if self._admitted is not None:
+            key, admitted = self._admitted
+            if self.store.get("confirmation") != admitted:
+                await self.hold(admitted)
+            else:
+                # A durable confirmation can still be reconciled on restart.
+                await self.cancel_session_processing(key)
+                self._admitted = None
         self._mark_disconnected()
 
     async def listen(self) -> None:

@@ -421,6 +421,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await restarted.disconnect()
                 return
             if blocked:
+                if case == "active-disconnect":
+                    await adapter.disconnect()
+                    await asyncio.wait_for(cancelled.wait(), timeout=3)
+                    assert not tool("confirm", **source)
+                    await make().poll()
+                    assert len(delivered) == 1
+                    return
                 if case == "active-extra":
                     prompts.insert(0, prompt("clarification"))
                 elif case == "active-edit":
@@ -457,6 +464,25 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 return
             if case != "gateway":
                 assert tool("confirm", **source)
+            if case in {"recover-missing", "recover-settled"}:
+                saved = adapter.store.get("run")
+                if case == "recover-settled":
+                    await adapter.poll()
+                    assert json.dumps(records).count("Sample verified.") == 1
+                await adapter.disconnect()
+                if case == "recover-missing":
+                    ledger = adapter.store.data_dir / "receipts.sqlite3"
+                    ledger.rename(ledger.with_suffix(".missing"))
+                del saved["fingerprint"]
+                adapter.store.set("run", saved)
+                before = len(records)
+                fresh = make()
+                await fresh.poll()
+                await fresh.poll()
+                await fresh.disconnect()
+                assert len(delivered) == 1
+                assert not any("mutation" in r["query"] for r in records[before:])
+                return
             if case in {"recover-confirmed", "recover-edited", "recover-stop"}:
                 await adapter.disconnect()
                 saved = adapter.store.get("run")
@@ -535,6 +561,8 @@ if __name__ == "__main__":
         "active-broken-null",
         "lost-run",
         "recover-confirmed",
+        "recover-missing",
+        "recover-settled",
         "recover-edited",
         "recover-stop",
         "incomplete",
@@ -542,6 +570,7 @@ if __name__ == "__main__":
         "drift",
         "active-stop",
         "active-extra",
+        "active-disconnect",
         "active-edit",
         "active-missing",
         "active-timeout",
