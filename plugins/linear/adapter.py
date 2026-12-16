@@ -30,6 +30,10 @@ log = logging.getLogger(__name__)
 STATE_ERRORS = (OSError, ValueError, RuntimeError)
 
 
+class HoldPending(Exception):
+    """Leave the current poll without touching failed storage again."""
+
+
 class StopRequest(MessageEvent):
     """Observe the gateway's public acceptance hook, not the text of its reply."""
 
@@ -77,7 +81,8 @@ class Sessions(BasePlatformAdapter):
         if self._admitted is not None:
             _, admitted = self._admitted
             if self.store.get("confirmation") != admitted:
-                await self.hold(admitted)
+                with suppress(HoldPending):
+                    await self.hold(admitted)
             else:
                 # A durable confirmation can still be reconciled on restart.
                 await self.interrupt_turn()
@@ -132,14 +137,14 @@ class Sessions(BasePlatformAdapter):
         except STATE_ERRORS:
             await self.interrupt_turn()
             await self.warn_unsaved()
-            return
+            raise HoldPending from None
         accepted = await self.interrupt_turn()
         if stopped and accepted:
             try:
                 self.store.set("run", dict(run, phase="stopped"))
             except STATE_ERRORS:
                 await self.warn_unsaved()
-                return
+                raise HoldPending from None
         self.cancellation.pending = None
 
     async def warn_unsaved(self) -> None:
@@ -223,7 +228,10 @@ class Sessions(BasePlatformAdapter):
         return True
 
     async def poll(self) -> None:
-        with (self.store.data_dir / "session.lock").open("ab") as lock:
+        with (
+            suppress(HoldPending),
+            (self.store.data_dir / "session.lock").open("ab") as lock,
+        ):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -269,8 +277,6 @@ class Sessions(BasePlatformAdapter):
                 await notify(self.store, self.recovery_target, phase)
                 return
             await self.advance()
-            if guard.pending is not None:
-                return
             held = self.store.get("run")
             if isinstance(held, dict) and held.get("phase") == "needs_review":
                 await notify(

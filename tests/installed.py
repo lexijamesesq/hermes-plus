@@ -813,6 +813,54 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 else:
                     raise AssertionError("Expected an ambiguous response")
+                if case.startswith("lost-result-hold-"):
+                    import time
+
+                    # Exercise the live listener. Restore the disk on its first scheduled retry.
+                    recovered = asyncio.Event()
+                    real_sleep = asyncio.sleep
+                    save_record = adapter.store.set
+
+                    def save_when_recovered(name: str, value: object) -> None:
+                        if not recovered.is_set():
+                            raise OSError("PRIVATE_DISK")
+                        save_record(name, value)
+
+                    async def next_poll(seconds: float) -> None:
+                        if asyncio.current_task() is adapter.listener and seconds >= 1:
+                            recovered.set()
+                            await real_sleep(0)
+                        else:
+                            await real_sleep(seconds)
+
+                    now = time.time()
+                    if case == "lost-result-hold-expired":
+                        now += 3600
+                    else:
+                        config["plugins"]["entries"]["linear"]["settings"][
+                            "outcome"
+                        ] = "Changed outcome"
+                        (home / "config.yaml").write_text(json.dumps(config))
+                    with (
+                        patch.object(
+                            adapter.store, "set", side_effect=save_when_recovered
+                        ),
+                        patch("asyncio.sleep", next_poll),
+                        patch("time.time", return_value=now),
+                    ):
+                        assert await adapter.connect()
+                        assert adapter.listener is not None
+                        await asyncio.wait_for(adapter.listener, timeout=4)
+                    assert recovered.is_set(), (
+                        "Listener exited while a hold was pending"
+                    )
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert len(notices) == 1 and "storage" in notices[0]
+                    await adapter.disconnect()
+                    await make().poll()
+                    assert len(notices) == 1
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    return
                 await adapter.disconnect()
                 fresh = make()
                 await fresh.poll()
@@ -996,6 +1044,8 @@ if __name__ == "__main__":
         "lost-completion-stop",
         "lost-completion-stale",
         "lost-result",
+        "lost-result-hold-expired",
+        "lost-result-hold-drift",
         "lost-result-transient",
         "lost-result-throttled",
         "lost-question",
