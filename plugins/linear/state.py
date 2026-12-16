@@ -1,6 +1,8 @@
 """Validate records read from Hermes before resuming or confirming a turn."""
 
 import re
+from dataclasses import dataclass, field
+from threading import Event
 from typing import NotRequired, TypeGuard, TypedDict
 
 
@@ -38,3 +40,13 @@ def valid_record(value: object) -> TypeGuard[Record]:
             and re.fullmatch("[0-9a-f]{64}", value.get("fingerprint", "")) is not None
         )
     return True
+
+
+@dataclass
+class Cancellation:
+    """One pilot per profile. A delayed tool call cannot undo a local stop."""
+
+    revoked: Event = field(default_factory=Event)
+    pending: dict[str, object] | None = None
+    warned: bool = False
+    retry_at: float = 0

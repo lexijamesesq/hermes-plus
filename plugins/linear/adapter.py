@@ -18,14 +18,24 @@ from gateway.session import build_session_key
 
 from . import PLATFORM, binding, can_connect
 from .client import Linear, ProtocolError, Prompt
-from .notice import notify
-from .state import Record, valid_record
+from .notice import deliver, notify
+from .state import Cancellation, Record, valid_record
 from .receipts import Receipts, Activity, Evidence
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_state import PluginState
 
 log = logging.getLogger(__name__)
+
+
+class StopRequest(MessageEvent):
+    """Observe the gateway's public acceptance hook, not the text of its reply."""
+
+    accepted = False
+
+    def accept_interrupt(self) -> None:
+        super().accept_interrupt()
+        self.accepted = True
 
 
 class Sessions(BasePlatformAdapter):
@@ -35,9 +45,11 @@ class Sessions(BasePlatformAdapter):
         state: "PluginState",
         settings: Callable[[], dict[str, str]],
         recovery_target: str,
+        cancellation: Cancellation,
     ) -> None:
         super().__init__(config, Platform(PLATFORM))
         self.store = state
+        self.cancellation = cancellation
         self.recovery_target = recovery_target
         self.current_settings = settings
         self.settings = settings()
@@ -61,13 +73,12 @@ class Sessions(BasePlatformAdapter):
                 await self.listener
             self.listener = None
         if self._admitted is not None:
-            key, admitted = self._admitted
+            _, admitted = self._admitted
             if self.store.get("confirmation") != admitted:
                 await self.hold(admitted)
             else:
                 # A durable confirmation can still be reconciled on restart.
-                await self.cancel_session_processing(key)
-                self._admitted = None
+                await self.interrupt_turn()
         self._mark_disconnected()
 
     async def listen(self) -> None:
@@ -75,6 +86,9 @@ class Sessions(BasePlatformAdapter):
             delay: float = 5
             try:
                 await self.poll()
+                if self.cancellation.pending is not None:
+                    await asyncio.sleep(30)
+                    continue
                 if (self.store.get("run") or {}).get("phase") == "waiting":
                     delay = 30
             except ProtocolError as exc:
@@ -108,9 +122,63 @@ class Sessions(BasePlatformAdapter):
 
     async def hold(self, run: Mapping[str, object], *, stopped: bool = False) -> None:
         """Withdraw confirmation authority before cancelling a local turn."""
-        self.store.set("run", dict(run, phase="stopped" if stopped else "needs_review"))
-        if self._admitted is not None:
-            key, _ = self._admitted
+        self.cancellation.revoked.set()
+        # Never persist a quiet Stop until the gateway has accepted the request.
+        self.cancellation.pending = dict(run, phase="needs_review")
+        try:
+            self.store.set("run", self.cancellation.pending)
+        except (OSError, ValueError):
+            await self.interrupt_turn()
+            await self.warn_unsaved()
+            return
+        self.cancellation.pending = None
+        accepted = await self.interrupt_turn()
+        if stopped and accepted:
+            self.store.set("run", dict(run, phase="stopped"))
+
+    async def warn_unsaved(self) -> None:
+        """Storage itself failed. Use the independent route without requiring a state write."""
+        guard = self.cancellation
+        if guard.warned or time.monotonic() < guard.retry_at:
+            return
+        guard.retry_at = time.monotonic() + 300
+        log.error(
+            "Linear hold could not be saved. Check the original work and profile storage."
+        )
+        guard.warned = await asyncio.to_thread(
+            deliver,
+            self.recovery_target,
+            "Hermes could not save the Linear stop or hold. Work may still be running. "
+            "Check the original turn and profile storage before restarting.",
+        )
+
+    async def interrupt_turn(self) -> bool:
+        """Stop the gateway-owned worker as well as the adapter's waiting task."""
+        if self._admitted is None:
+            return True
+        key, admitted = self._admitted
+        try:
+            if self.gateway_runner is not None:
+                # Only the original admission supplies identity. Never interpret a reply as a command.
+                message_id = "stop-" + admitted["prompt"]
+                source = self.build_source(
+                    chat_id=admitted["session"],
+                    chat_type="dm",
+                    user_id=self.settings["operator"],
+                    message_id=message_id,
+                )
+                if build_session_key(source) != key:
+                    raise RuntimeError("Linear cancellation identity changed")
+                request = StopRequest(
+                    text="/stop",
+                    source=source,
+                    message_id=message_id,
+                    allow_gateway_control=True,
+                )
+                await self.handle_message(request)
+                return request.accepted
+            return True
+        finally:
             await self.cancel_session_processing(key)
             self._admitted = None
 
@@ -154,6 +222,21 @@ class Sessions(BasePlatformAdapter):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
+            guard = self.cancellation
+            if guard.pending is not None:
+                try:
+                    self.store.set("run", guard.pending)
+                    if guard.warned:
+                        self.store.set("notice_sent", True)
+                    elif time.monotonic() < guard.retry_at:
+                        self.store.set(
+                            "notice_after",
+                            time.time() + guard.retry_at - time.monotonic(),
+                        )
+                    guard.pending = None
+                except (OSError, ValueError):
+                    await self.warn_unsaved()
+                    return
             run = self.store.get("run")
             if isinstance(run, dict) and run.get("phase") in (
                 "opening",
@@ -180,6 +263,8 @@ class Sessions(BasePlatformAdapter):
                 await notify(self.store, self.recovery_target, phase)
                 return
             await self.advance()
+            if guard.pending is not None:
+                return
             held = self.store.get("run")
             if isinstance(held, dict) and held.get("phase") == "needs_review":
                 await notify(

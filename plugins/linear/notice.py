@@ -74,7 +74,7 @@ async def notify(store: "PluginState", target: str, phase: str) -> bool:
         "finishing": "The published result could not be verified.",
     }.get(phase, "The turn could no longer be verified.")
     message = (
-        f"Hermes paused the Linear pilot. {reason} "
+        f"The Linear pilot needs review. Work may still be running. {reason} "
         "Check the issue history and the original Hermes turn before restarting. "
         "Do not repeat an action whose outcome is unknown."
     )

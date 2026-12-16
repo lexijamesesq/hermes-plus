@@ -83,12 +83,23 @@ Polling can resume when the credential returns within the deadline.
 Incomplete verification reads before work starts back off. A confirmed identity mismatch or
 archived issue ends the request before session creation.
 
-A Stop requests local cancellation. During an active turn, losing the
+A Stop sends a fixed Hermes `/stop` command for the original private
+session and cancels the adapter task waiting for it. The gateway owns the
+worker separately. Only the adapter builds this command. Linear answer text
+cannot invoke gateway commands. A request to stop does not prove all work
+has ended. During an active turn, losing the
 original answer, receiving multiple answers, a settings change or an expired
 deadline also triggers a cancellation request before polling ends.
 Cancellation requests cannot reverse a completed action or prevent a write
 already in flight. A Stop, a changed answer or multiple replies can leave the
 issue needing human attention. The pilot does not accept delegation.
+
+A refused Stop leaves the pilot under review and triggers the independent
+notice. If saving the hold fails, the running adapter rejects late confirmation,
+requests interruption and tries to notify without writing to the failed
+store. It retries saving the hold while running. This fallback lives in
+memory until storage recovers. After a process loss during a storage outage,
+inspect the original work before trusting the older record.
 
 The pilot consumes a scheduled request before creating the session. Losing
 the run record cannot make that request eligible again. A missing answer
