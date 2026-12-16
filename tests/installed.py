@@ -75,7 +75,9 @@ async def run(home, case):
         if case == "wrong-workspace":
             owner["organization"]["id"] = "other"
         if "viewer" in query:
-            if case == "incomplete" and len(records) == 1:
+            if (case == "incomplete" and len(records) == 1) or request.headers.get(
+                "Authorization"
+            ) == "Bearer unavailable":
                 return web.json_response({"data": {"viewer": None, "issue": None}})
             data = {
                 "viewer": dict(owner, id="other")
@@ -278,6 +280,12 @@ async def run(home, case):
                 )
                 await adapter.disconnect()
                 return
+            if case == "waiting-recovery":
+                del os.environ["LINEAR_AGENT_TOKEN"]
+                before = len(records)
+                await adapter.poll()
+                assert len(records) == before
+                os.environ["LINEAR_AGENT_TOKEN"] = "restored"
             if case == "swapped-start":
                 os.environ["LINEAR_AGENT_TOKEN"] = "swapped"
                 prompts.append(prompt("answer"))
@@ -328,6 +336,17 @@ async def run(home, case):
                     prompts.clear()
                 elif case == "active-rotation":
                     os.environ["LINEAR_AGENT_TOKEN"] = "swapped"
+                elif case == "active-key-loss":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                elif case == "active-incomplete":
+                    os.environ["LINEAR_AGENT_TOKEN"] = "unavailable"
+                    try:
+                        await adapter.poll()
+                    except Exception as error:
+                        assert type(error).__name__ == "ProtocolError"
+                    else:
+                        raise AssertionError("Expected incomplete verification")
+                    os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
                 elif case == "active-timeout":
                     import time
 
@@ -403,6 +422,9 @@ if __name__ == "__main__":
         "active-missing",
         "active-timeout",
         "active-rotation",
+        "active-key-loss",
+        "active-incomplete",
+        "waiting-recovery",
         "swapped-start",
         "swapped-finish",
         "valid-rotation",

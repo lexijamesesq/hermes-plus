@@ -82,9 +82,9 @@ class Sessions(BasePlatformAdapter):
                 delay = min(delay, max(0, pending["deadline"] - time.time()))
             await asyncio.sleep(delay)
 
-    async def hold(self, run: dict[str, object]) -> None:
+    async def hold(self, run: dict[str, object], *, stopped: bool = False) -> None:
         """Withdraw confirmation authority before cancelling a local turn."""
-        self.store.set("run", dict(run, phase="needs_review"))
+        self.store.set("run", dict(run, phase="stopped" if stopped else "needs_review"))
         if run.get("phase") == "working":
             sid, prompt = run["session"], run["prompt"]
             if not isinstance(sid, str) or not isinstance(prompt, str):
@@ -130,8 +130,12 @@ class Sessions(BasePlatformAdapter):
                 return
             token = get_scoped_secret("LINEAR_AGENT_TOKEN")
             if not token:
-                if run is not None:
+                self._verified_digest = None
+                if run and run["phase"] == "working":
                     await self.hold(run)
+                    log.warning(
+                        "Linear credential lost during work. Reconcile before restarting."
+                    )
                 return
             async with aiohttp.ClientSession() as http:
                 api = Linear(http)
@@ -198,15 +202,8 @@ class Sessions(BasePlatformAdapter):
             if run["phase"] == "working":
                 await self.hold(run)
             return
-        source = self.build_source(
-            chat_id=sid,
-            chat_type="dm",
-            user_id=cfg["operator"],
-            message_id=prompts[-1].id,
-        )
         if any(p.stop for p in prompts):
-            self.store.set("run", dict(run, phase="stopped"))
-            await self.cancel_session_processing(build_session_key(source))
+            await self.hold(run, stopped=True)
             return
         if len(prompts) != 1:
             await self.hold(run)
@@ -244,6 +241,12 @@ class Sessions(BasePlatformAdapter):
                 f"Linear issue {cfg['issue']}. Plan: {cfg['plan']}\nQuestion: {cfg['question']}\n"
                 f"Only call linear_session_confirm after verifying this outcome: {cfg['outcome']}. "
                 "Ordinary replies stay private."
+            )
+            source = self.build_source(
+                chat_id=sid,
+                chat_type="dm",
+                user_id=cfg["operator"],
+                message_id=prompt.id,
             )
             await self.handle_message(
                 MessageEvent(

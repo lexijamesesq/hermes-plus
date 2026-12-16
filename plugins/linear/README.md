@@ -75,7 +75,9 @@ polling, records `needs_review` and emits a warning. Check the provider and
 local work before intervening. Expiry cannot terminate external tasks.
 A fresh adapter or changed token requires a new actor and issue check.
 A missing credential or failed recheck during work places it under manual
-review. Incomplete verification reads before work starts back off. A confirmed identity mismatch or
+review. While waiting for an answer, a missing credential pauses requests.
+Polling can resume when the credential returns within the deadline.
+Incomplete verification reads before work starts back off. A confirmed identity mismatch or
 archived issue ends the request before session creation.
 
 A Stop requests local cancellation. During an active turn, losing the
