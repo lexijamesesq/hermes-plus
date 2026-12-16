@@ -82,7 +82,15 @@ Cancellation requests cannot reverse a completed action or prevent a write
 already in flight. A Stop, a changed answer or multiple replies can leave the
 issue needing human attention. The pilot does not accept delegation.
 
-After an interrupted write or handoff, inspect Linear and the Hermes turn
+The pilot consumes a scheduled request before creating the session. Losing
+the run record cannot make that request eligible again. A missing answer
+fingerprint blocks confirmation. The adapter can restore that fingerprint
+from its original handoff or a saved confirmation only when all other fields
+match, the pending receipt still exists, and fresh Linear reads verify the
+actor, issue and unchanged answer. Recovery never dispatches a second turn.
+A confirmed outcome still represents the agent's attestation.
+
+After an unresolved write or handoff, inspect Linear and the Hermes turn
 before acting. The stored phase and IDs live in the plugin's profile data
 alongside the receipts. A pending receipt alone never licenses a retry.
 Keep the same profile for recovery. If the outcome is uncertain, reconcile

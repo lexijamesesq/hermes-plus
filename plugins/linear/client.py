@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -62,7 +63,9 @@ class Linear:
     def __init__(self, session: ClientSession):
         self.session = session
 
-    async def _request(self, token, query, variables, field):
+    async def _request(
+        self, token: str, query: str, variables: dict[str, object], field: str | None
+    ) -> dict[str, Any]:
         try:
             async with self.session.post(
                 "https://api.linear.app/graphql",
@@ -156,7 +159,7 @@ class Linear:
             for x in (workspace, app, session, issue, actor)
         ):
             raise ValueError("Missing conversation identity")
-        prompts = []
+        prompts: list[Prompt] = []
         cursors = set()
         seen = set()
         after = None

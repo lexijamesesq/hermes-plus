@@ -12,8 +12,8 @@ An unresolved item blocks release.
 - Review the whole plugin against the [design questions](ARCHITECTURE.md).
   Check extension support against upstream documentation and the pinned host.
   Resolve outstanding identity, cancellation and recovery findings.
-- Run strict static type checks across production code and tests with a
-  reproducible toolchain. This gate remains open for the Linear pilot.
+- Run `make typecheck` across production code and tests against each pinned
+  host. Record the checker version and resolve any diagnostics.
 - Exercise the installed archive on every advertised host version, including
   fresh install, restart, profile isolation, configuration changes, upgrade
   from each supported predecessor, disable and rollback. Record versions,

@@ -1,4 +1,5 @@
 import subprocess
+from collections.abc import Callable
 import sys
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from linear.receipts import Activity, Evidence, Receipts
 
 
 class HandoffTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
         self.directory = Path(home.name)
@@ -18,13 +19,13 @@ class HandoffTest(unittest.TestCase):
         self.first = Receipts(self.directory)
         self.second = Receipts(self.directory)
 
-    def test_redelivery_after_completion_does_not_schedule_another_turn(self):
+    def test_redelivery_after_completion_does_not_schedule_another_turn(self) -> None:
         self.first.dispatch(self.key, lambda: Evidence.COMPLETED)
         restarted = Receipts(self.directory)
         restarted.dispatch(self.key, self.fail, reconcile=self.fail)
         self.assertEqual(restarted.unresolved(), set())
 
-    def test_interrupted_handoff_waits_for_positive_evidence(self):
+    def test_interrupted_handoff_waits_for_positive_evidence(self) -> None:
         self.first.dispatch(self.key, lambda: Evidence.UNKNOWN)
         restarted = Receipts(self.directory)
         restarted.dispatch(self.key, self.fail)
@@ -33,18 +34,18 @@ class HandoffTest(unittest.TestCase):
         restarted.dispatch(self.key, self.fail, reconcile=lambda: Evidence.COMPLETED)
         self.assertEqual(self.first.unresolved(), set())
 
-    def compete(self, reconcile=None):
+    def compete(self, reconcile: Callable[[], Evidence] | None = None) -> None:
         start = Barrier(2, timeout=5)
         inside, release = Event(), Event()
         calls = []
 
-        def send():
+        def send() -> Evidence:
             calls.append("sent")
             inside.set()
             self.assertTrue(release.wait(5))
             return Evidence.COMPLETED
 
-        def attempt(inbox):
+        def attempt(inbox: Receipts) -> None:
             start.wait()
             inbox.dispatch(self.key, send, reconcile=reconcile)
 
@@ -63,11 +64,11 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(calls, ["sent"])
         self.assertEqual(self.first.unresolved(), set())
 
-    def test_competing_pollers_admit_one_turn(self):
+    def test_competing_pollers_admit_one_turn(self) -> None:
         self.compete()
 
-    def test_proven_absent_dispatch_can_be_retried_by_only_one_worker(self):
-        def fail_before_dispatch():
+    def test_proven_absent_dispatch_can_be_retried_by_only_one_worker(self) -> None:
+        def fail_before_dispatch() -> Evidence:
             raise ConnectionError
 
         with self.assertRaises(ConnectionError):
@@ -75,10 +76,10 @@ class HandoffTest(unittest.TestCase):
         self.assertEqual(self.second.unresolved(), {self.key})
         self.compete(reconcile=lambda: Evidence.NEVER_SENT)
 
-    def test_independent_work_does_not_collide(self):
+    def test_independent_work_does_not_collide(self) -> None:
         effects = []
 
-        def send():
+        def send() -> Evidence:
             effects.append(1)
             return Evidence.COMPLETED
 
@@ -87,7 +88,7 @@ class HandoffTest(unittest.TestCase):
             self.first.dispatch(self.key._replace(**{field: "other"}), send)
         self.assertEqual(len(effects), 5)
 
-    def test_crash_after_an_effect_keeps_the_handoff_in_doubt(self):
+    def test_crash_after_an_effect_keeps_the_handoff_in_doubt(self) -> None:
         effect = self.directory / "effect"
         worker = """
 from linear.receipts import Activity, Receipts
@@ -109,7 +110,7 @@ Receipts(directory).dispatch(Activity(*sys.argv[2:]),send)
         self.assertEqual(effect.read_text(), "done")
         self.assertEqual(Receipts(self.directory).unresolved(), {self.key})
 
-    def test_missing_identity_fails_closed(self):
+    def test_missing_identity_fails_closed(self) -> None:
         with self.assertRaises(ValueError):
             self.first.dispatch(self.key._replace(app=" "), self.fail)
         self.assertEqual(self.first.unresolved(), set())

@@ -109,13 +109,14 @@ class Receipts:
 
     @staticmethod
     def _pending(db: sqlite3.Connection, key: Activity) -> bool:
-        return db.execute(
+        row: tuple[int] | None = db.execute(
             """
             SELECT settled FROM receipts
             WHERE workspace = ? AND app = ? AND session = ? AND activity = ?
         """,
             key,
-        ).fetchone() == (0,)
+        ).fetchone()
+        return row == (0,)
 
     def unresolved(self) -> set[Activity]:
         """Return an advisory snapshot. Only dispatch may authorize another send."""
