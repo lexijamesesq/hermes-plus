@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -26,8 +27,8 @@ READ = """
 query Read($session: String!, $after: String) {
   agentSession(id: $session) {
     id issue { id } appUser { id organization { id } } dismissedAt archivedAt
-    activities(first: 25, after: $after, orderBy: createdAt) {
-      nodes { id signal user { id active app } content { __typename ... on AgentActivityPromptContent { body } } }
+    activities(first: 25, after: $after, orderBy: createdAt, filter: {type: {eq: "prompt"}}) {
+      nodes { id createdAt signal user { id active app } content { __typename ... on AgentActivityPromptContent { body } } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -119,6 +120,8 @@ class Linear:
         session: str,
         issue: str,
         actor: str,
+        reconciled: str | None = None,
+        page_limit: int = 20,
     ) -> list[Prompt]:
         """Return authorized prompts in order, starting at the latest Stop, if present."""
         if not all(
@@ -130,7 +133,10 @@ class Linear:
         cursors = set()
         seen = set()
         after = None
-        for _ in range(20):
+        previous = None
+        if type(page_limit) is not int or page_limit < 1:
+            raise ValueError("Expected a positive page budget")
+        for _ in range(page_limit):
             record = await self._request(
                 token, READ, {"session": session, "after": after}, "agentSession"
             )
@@ -146,7 +152,18 @@ class Linear:
                 ):
                     raise ProtocolError("Conversation is no longer active or in scope")
                 activities = record["activities"]
-                for node in activities["nodes"]:
+                nodes = activities["nodes"]
+                if not isinstance(nodes, list):
+                    raise ProtocolError("Missing activities")
+                # Validate the whole page before trusting a Stop or a checkpoint.
+                for node in nodes:
+                    created = datetime.fromisoformat(node["createdAt"])
+                    if created.tzinfo is None or (
+                        previous is not None and created > previous
+                    ):
+                        raise ProtocolError("Expected newest-first activity pages")
+                    previous = created
+                for node in nodes:
                     content = node["content"]
                     if (
                         content["__typename"] != "AgentActivityPromptContent"
@@ -164,6 +181,8 @@ class Linear:
                         or not isinstance(content["body"], str)
                     ):
                         raise ProtocolError("Incomplete prompt")
+                    if key == reconciled:
+                        return prompts[::-1]
                     seen.add(key)
                     stop = node["signal"] == "stop"
                     if node["signal"] is not None and not stop:
@@ -180,6 +199,6 @@ class Linear:
                 if not isinstance(after, str) or not after or after in cursors:
                     raise ProtocolError("Invalid pagination cursor")
                 cursors.add(after)
-            except (TypeError, KeyError):
+            except (TypeError, KeyError, ValueError):
                 raise ProtocolError("Incomplete conversation response") from None
         raise ProtocolError("Conversation exceeds the polling limit")

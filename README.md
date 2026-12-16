@@ -53,7 +53,15 @@ prompts in chronological order from the latest authorized Stop onward.
 Handle Stop before dispatching newer work. A read does not cancel a running
 operation. Deduplicate activities across reads through the receipt store.
 
-Each read covers at most 20 pages of 25 activities. A longer history without
-a recent Stop raises an error instead of returning incomplete instructions.
-The client never retries mutations automatically. Reconcile uncertain writes
-against Linear before considering another attempt.
+The [Linear session activities schema](https://github.com/linear/linear/blob/b797096f0d5a3a53c88e6203da9b657542e9d776/packages/sdk/src/schema.graphql#L631-L638)
+specifies newest first when using `first`. The client requests creation order
+and checks timestamps within and across pages before trusting a cutoff.
+
+After reconciling all returned work, persist the newest processed prompt ID
+for that exact binding and pass it as `reconciled` on the next poll. Never
+advance past unresolved work. A default read covers up to 20 pages of 25
+prompts. If that limit is exceeded, the client raises an error without
+returning partial work. A caller can explicitly raise `page_limit` for recovery
+after checking the available API budget. Keep the previous checkpoint until
+recovery succeeds. The client never retries mutations automatically.
+Reconcile uncertain writes against Linear before considering another attempt.

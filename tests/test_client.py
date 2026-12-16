@@ -125,15 +125,16 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         record.update(changes)
         self.responses.append(web.json_response({"data": {"agentSession": record}}))
 
-    def prompt(self, key, user="operator", stop=False):
+    def prompt(self, key, user="operator", stop=False, second=10):
         return {
             "id": key,
+            "createdAt": f"2026-01-01T00:00:{second:02d}Z",
             "signal": "stop" if stop else None,
             "user": {"id": user, "active": True, "app": False},
             "content": {"__typename": "AgentActivityPromptContent", "body": "proceed"},
         }
 
-    async def poll(self):
+    async def poll(self, **options):
         return await self.client.prompts(
             "token",
             workspace="workspace",
@@ -141,6 +142,7 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             session="session",
             issue="issue",
             actor="operator",
+            **options,
         )
 
     async def test_stop_preempts_stale_work_across_pages(self):
@@ -238,3 +240,39 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.page([self.prompt("old")], issue={"id": "another"})
         with self.assertRaises(ProtocolError):
             await self.poll()
+
+    async def test_inverted_stop_page_fails_closed(self):
+        self.page(
+            [self.prompt("old", stop=True, second=1), self.prompt("new", second=2)]
+        )
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+
+    async def test_inverted_order_across_pages_fails_closed(self):
+        self.page([self.prompt("old", second=1)], "more")
+        self.page([self.prompt("latest", second=2)])
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+
+    async def test_limit_never_returns_partial_instructions(self):
+        for index in range(20):
+            self.page([self.prompt(str(index))], f"cursor-{index}")
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+        self.assertEqual(len(self.requests), 20)
+
+    async def test_reconciled_boundary_skips_older_pages(self):
+        self.page([self.prompt("new"), self.prompt("known")], "more")
+        self.page([self.prompt("stale")])
+        prompts = await self.poll(reconciled="known")
+        self.assertEqual([p.id for p in prompts], ["new"])
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_explicit_recovery_scan_after_extended_downtime(self):
+        for index in range(20):
+            self.page([self.prompt(str(index))], f"cursor-{index}")
+        self.page([self.prompt("oldest")])
+        prompts = await self.poll(page_limit=21)
+        self.assertEqual(
+            [p.id for p in prompts], ["oldest", *[str(i) for i in reversed(range(20))]]
+        )
