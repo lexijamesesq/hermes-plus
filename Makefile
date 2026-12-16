@@ -17,7 +17,9 @@ installed:
 # Package only committed plugin files. A consumer has no source checkout.
 package:
 	mkdir -p dist
-	git archive --format=tar.gz --prefix=linear/ -o dist/linear.tar.gz HEAD:plugins/linear
+	git show HEAD:LICENSE > dist/LICENSE
+	git archive --format=tar.gz --prefix=plugins/linear/ --add-file=dist/LICENSE \
+		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
 	$(RUN) --env PYTHONPATH=/opt/hermes \

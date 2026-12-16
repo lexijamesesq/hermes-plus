@@ -26,7 +26,8 @@ async def run(home, case, *, archive: Path | None = None):
         shutil.copytree(ROOT / "plugins/linear", home / "plugins/linear")
     else:
         with tarfile.open(archive, "r:gz") as package:
-            package.extractall(home / "plugins", filter="data")
+            package.extractall(home, filter="data")
+        assert (home / "plugins/linear/LICENSE").stat().st_size > 0
     config = {
         "plugins": {
             "enabled": ["linear"],

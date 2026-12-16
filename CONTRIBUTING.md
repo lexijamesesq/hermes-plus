@@ -7,7 +7,7 @@ breaking changes and changes to supported versions with the maintainer first.
 
 ## Local development
 
-Use Git, Make and a Docker engine running Linux containers. On macOS with
+Use Git 2.39 or newer, Make and a Docker engine running Linux containers. On macOS with
 OrbStack, select it for this shell with `export DOCKER_CONTEXT=orbstack`.
 The Makefile pins the development image by digest. The first pull needs a
 network connection. Tests run with networking disabled except for loopback.
@@ -18,7 +18,7 @@ Use only synthetic identities and disposable profiles.
 | `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
 | `make verify` | Both local suites pass. |
-| `make package` | Git can export the committed Linear directory into `dist/linear.tar.gz`. Uncommitted changes stay out. |
+| `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
 | `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
 
 Use the standard library’s `unittest` for focused behavior and isolated
