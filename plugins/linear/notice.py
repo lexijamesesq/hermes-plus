@@ -69,6 +69,7 @@ async def notify(store: "PluginState", target: str, phase: str) -> bool:
     reason = {
         "opening": "Linear did not confirm whether the session opened.",
         "planning": "The plan update could not be verified.",
+        "completing": "Linear did not confirm the plan completion update.",
         "asking": "Delivery of the question could not be verified.",
         "finishing": "The published result could not be verified.",
     }.get(phase, "The turn could no longer be verified.")

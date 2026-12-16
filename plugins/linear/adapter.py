@@ -10,14 +10,13 @@ from contextlib import suppress
 from typing import Any, TYPE_CHECKING
 
 import aiohttp
-from agent.secret_scope import serves_routed_profile
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.session import build_session_key
 
-from . import PLATFORM, binding
+from . import PLATFORM, binding, can_connect
 from .client import Linear, ProtocolError, Prompt
 from .notice import notify
 from .state import Record, valid_record
@@ -48,11 +47,7 @@ class Sessions(BasePlatformAdapter):
         self.listener: asyncio.Task[None] | None = None
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
-        if serves_routed_profile() or not (
-            get_scoped_secret("LINEAR_AGENT_TOKEN")
-            or self.store.get("run")
-            or self.store.get("request")
-        ):
+        if not can_connect(self.store):
             return False
         if self.listener is None or self.listener.done():
             self.listener = asyncio.create_task(self.listen())
@@ -86,14 +81,7 @@ class Sessions(BasePlatformAdapter):
                 log.warning(
                     "Linear session read or write failed. Check the binding and reconcile pending writes."
                 )
-                delay = 60
-                if (
-                    exc.retry_after
-                    and len(exc.retry_after) < 10
-                    and exc.retry_after.isascii()
-                    and exc.retry_after.isdigit()
-                ):
-                    delay = max(delay, int(exc.retry_after))
+                delay = exc.retry_delay()
             except Exception:
                 log.error(
                     "Linear session polling paused. Check the local state before restarting."
@@ -224,9 +212,7 @@ class Sessions(BasePlatformAdapter):
             if await self.reconcile_write(run):
                 return True
         except ProtocolError as error:
-            retry = error.retry_after or ""
-            if retry.isascii() and retry.isdigit() and len(retry) < 10:
-                delay = max(delay, int(retry))
+            delay = error.retry_delay()
         # A verified plan can lead to a new, independently uncertain publication.
         current = self.store.get("run")
         next_phase = current.get("phase") if isinstance(current, dict) else None

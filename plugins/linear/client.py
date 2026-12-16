@@ -74,6 +74,13 @@ class ProtocolError(Exception):
         super().__init__(message)
         self.retry_after = retry_after
 
+    def retry_delay(self) -> int:
+        """Respect a provider delay in seconds, with a one-minute minimum."""
+        value = self.retry_after or ""
+        if len(value) < 10 and value.isascii() and value.isdigit():
+            return max(60, int(value))
+        return 60
+
 
 class Linear:
     def __init__(self, session: ClientSession):

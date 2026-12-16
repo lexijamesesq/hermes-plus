@@ -133,6 +133,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case in {
                 "interrupted",
                 "notice-retry",
+                "notice-partial",
+                "notice-error",
+                "notice-exit",
                 "notice-timeout",
                 "notice-profile",
                 "notice-offline",
@@ -170,9 +173,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentActivityCreate": {"success": True}}
         elif "query Readback" in query:
             if (
-                case == "lost-result-transient"
+                case in {"lost-result-transient", "lost-result-throttled"}
                 and sum("query Readback" in r["query"] for r in records) == 1
             ):
+                if case == "lost-result-throttled":
+                    return web.Response(status=429, headers={"Retry-After": "120"})
                 return web.json_response({"errors": [{"message": "read unavailable"}]})
             question = body["variables"]["kind"] == "elicitation"
             data = {
@@ -289,6 +294,19 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 notices.append(kwargs["input"])
                 if case == "notice-timeout" and len(notices) == 1:
                     raise subprocess.TimeoutExpired(command, 30)
+                if len(notices) == 1:
+                    if case == "notice-partial":
+                        return subprocess.CompletedProcess(
+                            command, 0, '{"success":true,"partial_success":true}', ""
+                        )
+                    if case == "notice-error":
+                        return subprocess.CompletedProcess(
+                            command, 0, '{"success":true,"error":"PRIVATE_ERROR"}', ""
+                        )
+                    if case == "notice-exit":
+                        return subprocess.CompletedProcess(
+                            command, 1, '{"success":true}', ""
+                        )
                 skipped = case == "notice-retry" and len(notices) == 1
                 return subprocess.CompletedProcess(
                     command, 0, json.dumps({"success": True, "skipped": skipped}), ""
@@ -370,6 +388,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case in {
                 "interrupted",
                 "notice-retry",
+                "notice-partial",
+                "notice-error",
+                "notice-exit",
                 "notice-timeout",
                 "notice-profile",
                 "notice-offline",
@@ -384,6 +405,12 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     from hermes_constants import set_hermes_home_override
 
                     set_hermes_home_override(str(home / "secondary"))
+                    from gateway.config import GatewayConfig
+
+                    gateway = GatewayConfig(
+                        platforms={restarted.platform: PlatformConfig(enabled=True)}
+                    )
+                    assert restarted.platform not in gateway.get_connected_platforms()
                     assert not await restarted.connect()
                     assert not notices
                     return
@@ -403,7 +430,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert len(notices) == 1
                     return
                 await restarted.poll()
-                if case in {"notice-retry", "notice-timeout"}:
+                if case in {
+                    "notice-retry",
+                    "notice-timeout",
+                    "notice-partial",
+                    "notice-error",
+                    "notice-exit",
+                }:
                     assert len(notices) == 1, (
                         "An ambiguous session creation was invisible"
                     )
@@ -566,6 +599,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     await adapter.poll()
                     await asyncio.wait_for(cancelled.wait(), timeout=3)
                     assert len(records) == before
+                    assert len(notices) == 1 and "PRIVATE" not in notices[0]
+                    await make().poll()
+                    assert len(notices) == 1
                 await adapter.disconnect()
                 return
             if case == "timeout":
@@ -621,6 +657,10 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await asyncio.wait_for(cancelled.wait(), timeout=3)
                 assert not tool("confirm", **source)
                 assert "Sample verified." not in json.dumps(records)
+                if case == "active-stop":
+                    assert not notices
+                elif case == "active-edit":
+                    assert len(notices) == 1 and "PRIVATE" not in notices[0]
                 await adapter.disconnect()
                 return
             if case != "gateway":
@@ -687,6 +727,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case in {
                     "lost-completion-stale",
                     "lost-result-transient",
+                    "lost-result-throttled",
                     "lost-result-foreign",
                     "lost-result-signal",
                 }:
@@ -700,8 +741,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     for delay in (70, 140):
                         with patch("time.time", return_value=base + delay):
                             await make().poll()
+                        if case == "lost-result-throttled":
+                            assert sum(
+                                "query Readback" in r["query"] for r in records
+                            ) == (1 if delay == 70 else 2)
                 assert len(delivered) == 1
                 if case == "lost-completion-stale":
+                    assert "plan" in notices[0] and "completion" in notices[0]
                     assert len(notices) == 1 and "Sample verified." not in json.dumps(
                         records
                     )
@@ -826,6 +872,9 @@ if __name__ == "__main__":
         "stop",
         "interrupted",
         "notice-retry",
+        "notice-partial",
+        "notice-error",
+        "notice-exit",
         "notice-timeout",
         "notice-profile",
         "notice-offline",
@@ -837,6 +886,7 @@ if __name__ == "__main__":
         "lost-completion-stale",
         "lost-result",
         "lost-result-transient",
+        "lost-result-throttled",
         "lost-question",
         "lost-result-foreign",
         "extra",

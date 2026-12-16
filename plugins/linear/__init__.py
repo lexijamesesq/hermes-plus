@@ -12,6 +12,7 @@ from .notice import validate_target
 if TYPE_CHECKING:
     from gateway.config import PlatformConfig
     from hermes_cli.plugins_context import PluginContext
+    from hermes_cli.plugins_state import PluginState
     from .adapter import Sessions
 
 PLATFORM = "linearsessions"
@@ -40,8 +41,18 @@ def binding(config: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
-def register(ctx: "PluginContext") -> None:
+def can_connect(store: "PluginState") -> bool:
+    from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
+
+    return not serves_routed_profile() and bool(
+        get_scoped_secret("LINEAR_AGENT_TOKEN")
+        or store.get("run")
+        or store.get("request")
+    )
+
+
+def register(ctx: "PluginContext") -> None:
     from gateway.session_context import bound_session_env
 
     def factory(config: "PlatformConfig") -> "Sessions":
@@ -55,11 +66,7 @@ def register(ctx: "PluginContext") -> None:
         )
 
     def configured(config: "PlatformConfig") -> bool:
-        return bool(
-            get_scoped_secret("LINEAR_AGENT_TOKEN")
-            or ctx.state.get("run")
-            or ctx.state.get("request")
-        )
+        return can_connect(ctx.state)
 
     ctx.register_platform(
         name=PLATFORM,
