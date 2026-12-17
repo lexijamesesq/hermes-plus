@@ -239,6 +239,31 @@ async def exercise(
     assert not (await call("start", start, sid="second")).get("accepted")
     assert (await call("start", start)).get("accepted")
     assert len(writes()) == 3
+    if case in ("issue-retire", "issue-archive", "issue-refused"):
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+
+        def reads() -> int:
+            return sum("query Read(" in r["query"] for r in records)
+
+        before = reads()
+        assert await listener.connect()
+        try:
+            async with asyncio.timeout(8):
+                while reads() == before:
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(5.6)
+            assert reads() == before + 1, (
+                "Terminal or refused read repeated at normal cadence"
+            )
+        finally:
+            await listener.disconnect()
+        if case != "issue-refused":
+            assert "closed" in (await call("start", start))["error"].lower()
+            assert reads() == before + 1
+        return
     if case == "issue-gateway-restart":
         from gateway_restart import restart
 
@@ -253,6 +278,7 @@ async def exercise(
     )
     if case in (
         "issue-resume",
+        "issue-continue",
         "issue-source",
         "issue-retry",
         "issue-effect",
@@ -315,7 +341,12 @@ async def exercise(
                     return "done"
 
                 try:
-                    if case in ("issue-effect", "issue-source", "issue-retry"):
+                    if case in (
+                        "issue-effect",
+                        "issue-source",
+                        "issue-continue",
+                        "issue-retry",
+                    ):
                         dispatched: list[str] = []
 
                         def spawn_child(args: dict[str, Any]) -> str:
@@ -375,7 +406,12 @@ async def exercise(
                     raise
             else:
                 context = json.loads(event.text)
-                if case in ("issue-effect", "issue-source", "issue-retry"):
+                if case in (
+                    "issue-effect",
+                    "issue-source",
+                    "issue-continue",
+                    "issue-retry",
+                ):
                     effects = []
 
                     async def submit(operation: str, **args: Any) -> dict[str, Any]:
@@ -404,7 +440,7 @@ async def exercise(
                         effects.append("replayed")
                         return json.dumps(
                             {"success": True, "entries": int(committed.is_set())}
-                            if case == "issue-source"
+                            if case in ("issue-source", "issue-continue")
                             else {"success": False, "error": "log unavailable"}
                         )
 
@@ -437,6 +473,25 @@ async def exercise(
                         tool_call_id="read",
                     )
                     assert len(effects) == 1
+                    if case == "issue-continue":
+                        assert (
+                            await submit(
+                                "update",
+                                plan=revised,
+                                progress="Change confirmed in the log",
+                            )
+                        ).get("accepted")
+                        run_tool_execution_middleware(
+                            "write_fixture",
+                            {},
+                            attempt,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="next-step",
+                        )
+                        assert len(effects) == 2
+                        await resumed.put(context)
+                        return None
                     if case == "issue-source":
                         assert (await submit("complete", **done)).get("accepted")
                         await resumed.put(context)
@@ -537,7 +592,12 @@ async def exercise(
             post("stop", "Stop", stop=True)
             await asyncio.wait_for(cancelled.wait(), 12)
             status = await notice(5)
-            if case in ("issue-effect", "issue-source", "issue-retry"):
+            if case in (
+                "issue-effect",
+                "issue-source",
+                "issue-continue",
+                "issue-retry",
+            ):
                 release.set()
                 assert await asyncio.to_thread(committed.wait, 2)
                 assert "Stop requested" in status and "verification" in status, status
@@ -554,6 +614,9 @@ async def exercise(
                 assert await adapter.connect()
                 post("retry", "Resume")
                 await asyncio.wait_for(resumed.get(), 12)
+                if case == "issue-continue":
+                    assert writes()[-1]["content"]["type"] == "thought"
+                    return
                 if case == "issue-source":
                     assert writes()[-1]["content"]["type"] == "response"
                     return
@@ -839,3 +902,4 @@ async def exercise(
     assert not (await call("update", dict(progress, revision=3))).get("accepted")
     assert len(writes()) == 7
     assert "private" not in json.dumps(records)
+    assert "completed" in (await call("start", start))["error"].lower()

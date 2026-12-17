@@ -30,12 +30,9 @@ package:
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
-	set -e; for scenario in issue-work issue-question issue-direction issue-resume issue-origin-stop issue-origin-control issue-effect issue-source issue-retry issue-plan-input issue-progress-input issue-notice-input issue-gateway-restart issue-approval issue-recover issue-read-receipt issue-lost-result issue-access-renewed issue-dismissed issue-limited-create issue-receipt-outage; do \
-		echo "Testing packaged plugin: $$scenario"; \
-		$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
-			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
-			$(HERMES) tests/installed.py "$$scenario" /work/linear.tar.gz; \
-	done
+	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
+		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+		$(HERMES) tests/installed.py --archive /work/linear.tar.gz
 
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \

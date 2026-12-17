@@ -101,9 +101,9 @@ class SessionClosed(ProtocolError):
     """The verified session was dismissed or archived."""
 
 
-def _closed(record: dict[str, Any]) -> bool:
+def _closed(record: dict[str, Any], issue_archived: Any = None) -> bool:
     closed = False
-    for stamp in (record["dismissedAt"], record["archivedAt"]):
+    for stamp in (record["dismissedAt"], record["archivedAt"], issue_archived):
         if stamp is None:
             continue
         try:
@@ -158,7 +158,10 @@ class Linear:
 
     async def verify(self, token: str, workspace: str, app: str, issue: str) -> bool:
         data = await self._request(token, VERIFY, {"issue": issue}, None)
-        return self.in_scope(data, data.get("issue"), workspace, app, issue)
+        return (
+            self.in_scope(data, data.get("issue"), workspace, app, issue)
+            and data["issue"]["archivedAt"] is None
+        )
 
     @staticmethod
     def in_scope(
@@ -177,7 +180,7 @@ class Linear:
             or (archived is not None and not isinstance(archived, str))
         ):
             raise ProtocolError("Invalid verification response")
-        return ids == (workspace, app, issue) and all(flags) and archived is None
+        return ids == (workspace, app, issue) and all(flags)
 
     async def start(self, token: str, issue: str) -> str:
         result = await self._request(
@@ -347,7 +350,7 @@ class Linear:
                     or owner["organization"]["id"] != workspace
                 ):
                     raise ProtocolError("Conversation is no longer active or in scope")
-                if _closed(record):
+                if _closed(record, record["issue"]["archivedAt"]):
                     raise SessionClosed("Linear session closed")
                 activities = record["activities"]
                 nodes = activities["nodes"]

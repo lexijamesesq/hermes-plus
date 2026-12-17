@@ -178,6 +178,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 return web.Response(status=503)
             data = {"agentActivityCreate": {"success": True}}
         else:
+            listening = sum(r["query"] == query for r in records) > 2
+            if case == "issue-refused" and listening:
+                return web.Response(status=403)
             if (
                 case == "issue-read-outage"
                 and sum(r["query"] == query for r in records) == 1
@@ -195,9 +198,15 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 "agentSession": {
                     "id": "chat",
                     "appUser": owner,
-                    "issue": {"id": "issue", "archivedAt": None},
+                    "issue": {
+                        "id": "issue",
+                        "archivedAt": "2026-01-01T00:00:00Z"
+                        if case == "issue-archive" and listening
+                        else None,
+                    },
                     "dismissedAt": "2026-01-01T00:00:00Z"
                     if case == "issue-dismissed"
+                    or (case == "issue-retire" and listening)
                     else None,
                     "archivedAt": None,
                     "activities": {
@@ -248,6 +257,10 @@ if __name__ == "__main__":
         "issue-origin-control",
         "issue-effect",
         "issue-source",
+        "issue-continue",
+        "issue-retire",
+        "issue-archive",
+        "issue-refused",
         "issue-retry",
         "issue-gateway-restart",
         "issue-plan-input",
@@ -273,10 +286,10 @@ if __name__ == "__main__":
     )
     if not __debug__:
         raise SystemExit("Run without optimization so assertions execute")
-    if len(sys.argv) == 1:
+    if len(sys.argv) == 1 or (len(sys.argv) == 3 and sys.argv[1] == "--archive"):
         for case in cases:
             subprocess.run(
-                [sys.executable, __file__, case],
+                [sys.executable, __file__, case, *sys.argv[2:]],
                 check=True,
                 timeout=130 if case == "issue-gateway-restart" else 65,
             )

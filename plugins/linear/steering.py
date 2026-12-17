@@ -1,7 +1,6 @@
 """Admit authorized Linear instructions into private Hermes turns."""
 
 import asyncio
-import fcntl
 import json
 import logging
 from uuid import uuid4
@@ -19,8 +18,16 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult, ExecApproval
 from gateway.platforms.event import MessageEvent
 
 from . import PLATFORM, can_connect
-from .client import OUTCOMES, RETRY, Linear, Prompt, ProtocolError
-from .work import GATEWAY_RUN, Change, Pickup, confirm, digest, text
+from .client import (
+    OUTCOMES,
+    RETRY,
+    AccessDenied,
+    Linear,
+    Prompt,
+    ProtocolError,
+    SessionClosed,
+)
+from .work import GATEWAY_RUN, Change, Pickup, confirm, digest, text, try_lock
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -82,7 +89,8 @@ def admit_turn(ctx: "PluginContext") -> None:
     key = "issue:" + digest(mark.issue)
     store = ctx.state
     with (store.data_dir / key).open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not try_lock(lock.fileno()):
+            return
         saved = store.get(key)
         if saved.get("reserved") and saved["message"] == mark.message:
             saved.pop("reserved")
@@ -105,7 +113,8 @@ def authorize_tool(
     if private and private.mode != "work" and not read_only:
         return None
     with (store.data_dir / key).open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not try_lock(lock.fileno()):
+            return None
         saved = store.get(key)
         if (
             not isinstance(saved, dict)
@@ -143,7 +152,9 @@ def tool_returned(ctx: "PluginContext", issue: str, call_id: str) -> None:
     store = ctx.state
     key = "issue:" + digest(issue)
     with (store.data_dir / key).open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not try_lock(lock.fileno()):
+            log.warning("Issue busy. Tool outcome remains pending.")
+            return
         saved = store.get(key)
         if not isinstance(saved, dict):
             return
@@ -290,12 +301,22 @@ class Steering(BasePlatformAdapter):
     async def listen(self) -> None:
         async with aiohttp.ClientSession() as http:
             api = Linear(http)
+            retry_at: dict[str, float] = {}
+            clock = asyncio.get_running_loop().time
             while True:
                 delay = 5
                 try:
                     for path in self.ctx.state.data_dir.glob("issue:*"):
+                        if clock() < retry_at.get(path.name, 0):
+                            continue
+                        retry_at.pop(path.name, None)
                         try:
                             await self.poll(api, path.name)
+                        except AccessDenied as exc:
+                            log.error(
+                                "Linear refused access. Check the profile grant. Backing off."
+                            )
+                            retry_at[path.name] = clock() + exc.retry_delay()
                         except ProtocolError as exc:
                             log.warning("Linear instruction read failed. Retrying.")
                             if exc.retry_after:
@@ -432,7 +453,11 @@ class Steering(BasePlatformAdapter):
     async def poll(self, api: Linear, key: str) -> None:
         store = self.ctx.state
         saved = store.get(key)
-        if not saved or not saved.get("session") or saved.get("phase") == "done":
+        if (
+            not saved
+            or not saved.get("session")
+            or saved.get("phase") in ("done", "closed")
+        ):
             return
         issue = saved.get("issue")
         if not issue or key != "issue:" + digest(issue):
@@ -447,17 +472,27 @@ class Steering(BasePlatformAdapter):
             raise ProtocolError("Operator grant changed")
         token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
         # Stop and new directions take precedence over delivery bookkeeping.
-        replies = outstanding(
-            saved,
-            await api.prompts(
+        try:
+            prompts = await api.prompts(
                 token,
                 workspace=workspace,
                 app=app,
                 session=sid,
                 issue=issue,
                 actor=operator,
-            ),
-        )
+            )
+        except SessionClosed:
+            with (store.data_dir / key).open("ab") as lock:
+                if not try_lock(lock.fileno()) or saved != store.get(key):
+                    return
+                if saved.get("effect"):
+                    preserve_interruption(saved)
+                saved["phase"] = "closed"
+                store.set(key, saved)
+            await self.interrupt(sid, operator, "closed")
+            log.info("Retired a closed Linear session.")
+            return
+        replies = outstanding(saved, prompts)
         lost = sid not in self.active and (
             saved.get("running") or saved.get("reserved")
         )
@@ -476,9 +511,7 @@ class Steering(BasePlatformAdapter):
         ) or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return
         with (store.data_dir / key).open("ab") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if not try_lock(lock.fileno()):
                 return
             if store.get(key) != saved:
                 return
@@ -759,7 +792,11 @@ class Steering(BasePlatformAdapter):
                 key = "issue:" + digest(mark.issue)
                 store = self.ctx.state
                 with (store.data_dir / key).open("ab") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not try_lock(lock.fileno()):
+                        log.warning(
+                            "Issue busy. Recovering the unfinished turn on the next poll."
+                        )
+                        return
                     saved = store.get(key)
                     if not isinstance(saved, dict):
                         log.error("Linear issue state unavailable at turn completion.")

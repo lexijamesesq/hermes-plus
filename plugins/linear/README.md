@@ -150,6 +150,14 @@ it. It cannot contain arbitrary host code. Uncertain session creation,
 unconfirmed notices and prolonged service outages may require manual
 inspection of the issue and gateway.
 
+## When a session ends
+
+A profile keeps one record per issue. It cannot start the same issue again
+after completion. The listener retires dismissed or archived sessions and
+archived issues. Check any unfinished outside action at its source before
+moving work elsewhere. A refused read delays checks for that issue by at
+least a minute. Restore the grant to resume checks.
+
 ## Retiring the scheduled prototype
 
 Disable the old schedule before switching. Reconcile each outstanding action

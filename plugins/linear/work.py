@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
-from .client import Linear, ProtocolError
+from .client import AccessDenied, Linear, ProtocolError, SessionClosed
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -22,6 +22,15 @@ if TYPE_CHECKING:
 
 # One gateway per profile. A new process cannot inherit an origin turn.
 GATEWAY_RUN = str(uuid4())
+
+
+def try_lock(fd: int) -> bool:
+    """Never wait on a file lock from the gateway event loop."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
 
 
 def digest(value: object) -> str:
@@ -223,9 +232,7 @@ async def submit(
     stamp = digest(vars(change))
     store.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (store.data_dir / key).open("ab") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not try_lock(lock.fileno()):
             return reject("Issue busy. Retry the same change.")
         saved = store.get(key)
         if saved is None:
@@ -244,6 +251,12 @@ async def submit(
             }
         if not isinstance(saved, dict) or saved.get("owner") != account:
             return reject("Different owner or unreadable issue")
+        if saved.get("phase") == "closed":
+            return reject("Linear session closed or issue archived")
+        if saved.get("phase") == "done" and not change.revision:
+            return reject(
+                "This profile already completed the issue. Starting it again is unsupported."
+            )
         if saved.get("reserved") or saved.get("message") != (
             mark.message if mark else None
         ):
@@ -548,6 +561,10 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                 )
             except (ValueError, KeyError, TypeError):
                 return reject("Check the current turn, grants and work fields")
+            except SessionClosed:
+                return reject("Linear session closed or issue archived")
+            except AccessDenied:
+                return reject("Linear refused access. Check the account grant.")
             except (RuntimeError, OSError, ProtocolError):
                 return reject("Unconfirmed. Inspect the issue before retrying.")
 
