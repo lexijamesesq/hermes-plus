@@ -10,7 +10,7 @@ RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privi
 
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 
-.PHONY: verify unit installed package consumer typecheck validate
+.PHONY: verify unit installed package consumer consumer-smoke typecheck validate
 verify: unit validate installed typecheck
 
 validate:
@@ -29,10 +29,13 @@ package:
 	git archive --format=tar.gz --prefix=plugins/linear/ --add-file=dist/LICENSE \
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
-consumer: package
+# Both targets use the same archive and offline Hermes environment.
+consumer: SCENARIO := --archive
+consumer-smoke: SCENARIO := issue-work
+consumer consumer-smoke: package
 	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
-		$(HERMES) tests/installed.py --archive /work/linear.tar.gz
+		$(HERMES) tests/installed.py $(SCENARIO) /work/linear.tar.gz
 
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \

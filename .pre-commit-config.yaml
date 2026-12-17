@@ -92,3 +92,13 @@ repos:
         types_or: [html]
         additional_dependencies: ["prettier@3.10.3"]
         stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      - id: plugin-checks
+        name: Test, validate and type-check the plugin against pinned Hermes
+        entry: make unit validate typecheck
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        always_run: true

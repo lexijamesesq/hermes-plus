@@ -14,6 +14,8 @@ An unresolved item blocks release.
   Resolve outstanding identity, cancellation and recovery findings.
 - Run `make typecheck` across production code and tests against each pinned
   host. Record the checker version and resolve any diagnostics.
+- Run `make verify` and `make consumer` from a clean checkout of the
+  candidate. The PR smoke test covers only one issue lifecycle.
 - Exercise the installed archive on every advertised host version, including
   fresh install, restart, profile isolation, configuration changes, upgrade
   from each supported predecessor, disable and rollback. Record versions,

@@ -25,7 +25,7 @@ jobs:
     needs: checks
     if: needs.checks.outputs.classification != 'mechanical' && needs.checks.outputs.classification != 'documentation'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
     concurrency:
@@ -50,7 +50,5 @@ jobs:
         with:
           ref: ${{ needs.checks.outputs.head_sha }}
           persist-credentials: false
-      - name: Install the committed plugin archive in an isolated Hermes profile
-        run: make consumer
-      - name: Check plugin and test types against the pinned Hermes interfaces
-        run: make typecheck
+      - name: Start, update and complete one issue with the installed archive
+        run: make consumer-smoke

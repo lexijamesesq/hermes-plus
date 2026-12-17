@@ -20,7 +20,8 @@ Use only synthetic identities and disposable profiles.
 | `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
 | `make verify` | Both local suites, plugin validation and strict type checking pass. |
 | `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
-| `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
+| `make consumer-smoke` | The committed archive installs without a source mount and completes one issue through Hermes tools. |
+| `make consumer` | All installed scenarios run against the committed archive, including gateway restart and recovery. |
 
 Use the standard library’s `unittest` for focused behavior and isolated
 processes for Hermes scenarios that share global registries. Keep external
@@ -54,10 +55,11 @@ uv pip compile --python-version 3.14 --universal --generate-hashes --no-header \
    outside data before decisions and keep blocking work off the event loop.
    Include denial, interruption and privacy cases where relevant. Keep
    examples free of secrets and deployment-specific names.
-3. Run the focused test and its surrounding suite. Run `make verify` for
-   runtime changes. Run the repository hooks, including
-   `pre-commit run --all-files`. Commit the candidate and run `make consumer`
-   for packaging, runtime or installation changes. Check the working tree is clean.
+3. Run the focused test and its surrounding suite. Run `make verify` locally
+   for plugin, test or build changes before publication. Run the repository hooks, including
+   `pre-commit run --all-files`. Commit the candidate and run
+   `make consumer-smoke`. For packaging or installation changes, also run
+   `make consumer` to exercise the full archive suite. Check the working tree is clean.
 4. Have a non-author engineer challenge the design and independently exercise
    the candidate against the original outcome. Give them the exact revision,
    scope and constraints. Ask for a counterexample beyond your own tests.
@@ -76,10 +78,12 @@ workflow accepts same-repository heads. Report vulnerabilities
 ## Hosted checks
 
 The shared workflow owns scanning, classification and PR review. Functional
-changes also run Package Validation, including the type check, against its authenticated head in an
-isolated read-only job. Mechanical and documentation changes skip that job.
-The local suites remain the developer’s responsibility. Hosted review is
-the final check after independent validation.
+changes also run `make consumer-smoke` in Package Validation against the
+authenticated head in an isolated read-only job. Mechanical and documentation
+changes skip that job. The local pre-push hook runs unit tests,
+manifest validation and strict type checking on every push, including
+deletions. Contributors run the full installed suite locally before independent
+validation. Hosted review is the final check.
 
 ## Release responsibility
 
