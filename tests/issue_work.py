@@ -191,6 +191,15 @@ async def exercise(
                             while len(writes()) == 3:
                                 await asyncio.sleep(0.05)
                         assert "Resume" in writes()[3]["content"]["body"]
+                elif case == "issue-origin-outage":
+                    from importlib import import_module
+
+                    provider = import_module("sample")
+                    provider.offline = True
+                    while not provider.failures:
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(5.5)
+                    assert provider.failures == 1, "Provider retried without backoff"
                 elif case == "issue-controls-disconnect":
                     await listener.disconnect()
                 elif case.startswith("issue-controls-"):

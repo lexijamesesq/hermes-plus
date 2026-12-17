@@ -47,7 +47,10 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             },
         }
     }
-    if case.startswith("issue-provider") or case == "issue-origin-control":
+    if case.startswith("issue-provider") or case in (
+        "issue-origin-control",
+        "issue-origin-outage",
+    ):
         config["plugins"]["entries"]["linear"]["settings"]["credential_provider"] = (
             "sample"
         )
@@ -62,8 +65,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             (home / "sample.py").write_text("""
 import asyncio
 current = "first"
+failures = 0
+offline = False
 def token(rejected=None):
-    global current
+    global current, failures
+    if offline:
+        failures += 1
+        raise RuntimeError("private failure")
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -329,6 +337,7 @@ if __name__ == "__main__":
         "issue-controls-restored",
         "issue-controls-disconnect",
         "issue-origin-control",
+        "issue-origin-outage",
         "issue-effect",
         "issue-source",
         "issue-continue",

@@ -8,7 +8,7 @@ from threading import Lock
 from agent.secret_scope import serves_routed_profile
 from gateway.platforms._shared import get_scoped_secret
 
-from .client import ProtocolError
+from .client import AccessDenied
 
 
 class Credentials:
@@ -64,7 +64,7 @@ class Credentials:
             except Exception:
                 pass
             self._token = ""
-            raise ProtocolError("Linear credential unavailable")
+            raise AccessDenied("Linear credential unavailable")
 
     async def token(self) -> str:
         if self.static:
