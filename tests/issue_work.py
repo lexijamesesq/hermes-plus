@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 from typing import Any
+from pathlib import Path
 from collections.abc import Callable
 from gateway.platform_registry import platform_registry
 from gateway.config import PlatformConfig
@@ -16,6 +17,7 @@ from tools.registry import registry
 
 async def exercise(
     case: str,
+    home: Path,
     records: list[dict[str, Any]],
     prompts: list[dict[str, Any]],
     prompt: Callable[[str], dict[str, Any]],
@@ -202,6 +204,32 @@ async def exercise(
                             tool_call_id="child",
                         )
                         assert not dispatched, "A child can outlive the issue turn"
+                        (state,) = [
+                            f
+                            for f in home.rglob("state.json")
+                            if "issue:" in f.read_text()
+                        ]
+                        original = state.read_bytes()
+                        try:
+                            for missing in (True, False):
+                                if missing:
+                                    state.unlink()
+                                else:
+                                    state.write_text("{}")
+                                await asyncio.to_thread(
+                                    run_tool_execution_middleware,
+                                    "write_fixture",
+                                    {"goal": "untracked write"},
+                                    spawn_child,
+                                    session_id="linear",
+                                    turn_id="turn",
+                                    tool_call_id="lost-record",
+                                )
+                                assert not dispatched, (
+                                    "Missing issue allowed an untracked write"
+                                )
+                        finally:
+                            state.write_bytes(original)
                         await asyncio.to_thread(
                             run_tool_execution_middleware,
                             "write_fixture",

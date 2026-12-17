@@ -85,27 +85,33 @@ def admit_turn(ctx: "PluginContext") -> None:
             mark.started = True
 
 
-def begin_effect(ctx: "PluginContext", mark: Admission) -> bool:
+def authorize_tool(ctx: "PluginContext", mark: Admission, tool_name: str) -> bool:
     """Record uncertainty before dispatch, even if the worker outlives Hermes."""
     if not mark.live or not mark.started:
         return False
     key = "issue:" + digest(mark.issue)
     store = ctx.state
-    try:
-        with (store.data_dir / key).open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            saved = store.get(key)
-            if (
-                not mark.live
-                or saved.get("running") != mark.message
-                or saved.get("phase") != "open"
-            ):
-                return False
+    allowed = ctx.get_config("verification_tools")
+    read_only = isinstance(allowed, list) and tool_name in allowed
+    if mark.review and not read_only:
+        return False
+    with (store.data_dir / key).open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        saved = store.get(key)
+        if (
+            not mark.live
+            or not isinstance(saved, dict)
+            or saved.get("issue") != mark.issue
+            or saved.get("session") != mark.session
+            or saved.get("origin") != mark.owner
+            or saved.get("running") != mark.message
+            or saved.get("phase") != "open"
+        ):
+            return False
+        if not read_only:
             saved["effect"] = True
             store.set(key, saved)
-            return True
-    except (OSError, RuntimeError, ValueError, TypeError):
-        return False
+        return True
 
 
 def outstanding(saved: dict[str, Any], prompts: list[Prompt]) -> list[Prompt]:
@@ -607,6 +613,9 @@ class Steering(BasePlatformAdapter):
                 with (store.data_dir / key).open("ab") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     saved = store.get(key)
+                    if not isinstance(saved, dict):
+                        log.error("Linear issue state unavailable at turn completion.")
+                        return
                     if saved.get("running") == mark.message:
                         if (mark.review or mark.approval_declined) and saved[
                             "phase"

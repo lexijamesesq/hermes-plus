@@ -473,7 +473,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case.startswith("issue-"):
                 from issue_work import exercise
 
-                await exercise(case, records, prompts, prompt)
+                await exercise(case, home, records, prompts, prompt)
                 return
             adapter = make()
             assert not tool("start", platform="slack"), "unexpected non-scheduled start"

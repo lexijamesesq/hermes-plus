@@ -369,42 +369,45 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         turn_id: str = "",
         **_: Any,
     ) -> Any:
-        from .steering import admission, begin_effect
+        from .steering import admission, authorize_tool
 
-        mark = admission.get()
         from gateway.session_context import get_session_env
         from . import PLATFORM
 
-        with guard:
-            key = turns.get(session_id, ("", ""))[1]
-        private = (
-            get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM
-            or f":{PLATFORM}:" in key
-        )
-        if private and not mark:
-            return reject("Missing Linear authorization")
-        if mark and (not mark.live or not mark.started):
-            return reject("Linear issue stopped")
-        if tool_name not in {
+        issue_tool = tool_name in {
             "linear_session_start",
             "linear_session_update",
             "linear_session_complete",
             "linear_session_ask",
-        }:
-            if mark:
-                # The gateway can detach delegated work from the parent turn.
-                # Stop covers only the dedicated conversation.
+        }
+        # Hermes falls through to the tool if a middleware callback raises.
+        # Keep the decision inside this boundary and execution outside it.
+        try:
+            mark = admission.get()
+            with guard:
+                key = turns.get(session_id, ("", ""))[1]
+            private = (
+                get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM
+                or f":{PLATFORM}:" in key
+            )
+            if private and not mark:
+                return reject("Missing Linear authorization")
+            if mark and (not mark.live or not mark.started):
+                return reject("Linear issue stopped")
+            if mark and not issue_tool:
                 if tool_name == "delegate_task":
                     return reject(
                         "Keep this issue in the current turn. Delegation can outlive Stop."
                     )
-                allowed = ctx.get_config("verification_tools")
-                if isinstance(allowed, list) and tool_name in allowed:
-                    return next_call()
-                if mark.review:
-                    return reject("Only configured read-only checks are available")
-                if not begin_effect(ctx, mark):
-                    return reject("Issue work is paused")
+                if not authorize_tool(ctx, mark, tool_name):
+                    return reject(
+                        "Only configured read-only checks are available"
+                        if mark.review
+                        else "Issue work is paused"
+                    )
+        except Exception:
+            return reject("Cannot verify issue work. Check the saved record.")
+        if not issue_tool:
             return next_call()
         if not tool_call_id:
             return reject("Use a current Hermes tool call")
