@@ -248,6 +248,35 @@ async def exercise(
     result = await call(
         "start", start, during_turn=check_queue if case == "issue-question" else None
     )
+    if case == "issue-ended-pickup":
+        assert not result.get("accepted") and len(writes()) == 2
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+        received: list[dict[str, Any]] = []
+
+        async def continue_work(event: Any) -> None:
+            received.append(json.loads(event.text))
+
+        listener.set_message_handler(continue_work)
+        assert await listener.connect()
+        try:
+            async with asyncio.timeout(12):
+                while len(writes()) < 3:
+                    await asyncio.sleep(0.05)
+            question = writes()[2]["content"]
+            assert question["type"] == "elicitation" and "continue" in question["body"]
+            assert not received
+            prompts.insert(0, prompt("continue"))
+            async with asyncio.timeout(16):
+                while not received:
+                    await asyncio.sleep(0.05)
+            assert len(received) == 1 and start["finding"] in json.dumps(received)
+            assert len(writes()) == 3
+        finally:
+            await listener.disconnect()
+        return
     if case.endswith("-input"):
         assert bool(result.get("accepted")) == (case != "issue-plan-input")
         if case == "issue-progress-input":

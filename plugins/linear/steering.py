@@ -618,10 +618,14 @@ class Steering(BasePlatformAdapter):
         lost = sid not in self.active and (
             saved.get("running") or saved.get("reserved")
         )
+        incomplete = saved["phase"] in ("opened", "planning", "planned")
         unattended = (
-            saved["phase"] in ("open", "opened", "planning", "planned")
-            and not saved.get("message")
-            and saved.get("pickup") not in (None, GATEWAY_RUN)
+            not saved.get("message")
+            and saved.get("pickup") is not None
+            and (
+                (incomplete and not self.listening.pickup_active(issue))
+                or (saved["phase"] == "open" and saved["pickup"] != GATEWAY_RUN)
+            )
         )
         if (
             not replies
@@ -678,7 +682,7 @@ class Steering(BasePlatformAdapter):
                     raise ProtocolError("Unverified publication")
                 else:
                     saved["history"].append({"unconfirmed": change.body})
-            if saved["phase"] in ("opened", "planning", "planned"):
+            if incomplete:
                 change = Change(**saved["pending"])
                 matched = saved["phase"] == "planned"
                 if saved["phase"] == "planning":
@@ -777,7 +781,11 @@ class Steering(BasePlatformAdapter):
                     token,
                     key,
                     saved,
-                    "Hermes connected with this issue still open. "
+                    (
+                        "Hermes could not confirm the update before the turn ended. "
+                        if incomplete
+                        else "Hermes connected with this issue still open. "
+                    )
                     + (
                         "An action may still be running. Reply here to verify it before continuing."
                         if saved.get("effect")
