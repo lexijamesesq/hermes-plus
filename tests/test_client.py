@@ -109,6 +109,28 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.retry_after, "9")
         self.assertEqual(len(self.requests), 2)
 
+    async def test_limit_without_retry_after_uses_exhausted_budget_reset(self) -> None:
+        self.responses.append(
+            web.Response(
+                status=429,
+                headers={
+                    "X-RateLimit-Requests-Remaining": "0",
+                    "X-RateLimit-Requests-Reset": "1120500",
+                    "X-RateLimit-Complexity-Remaining": "400",
+                    "X-RateLimit-Complexity-Reset": "2000000",
+                },
+            )
+        )
+        with (
+            patch("time.time", return_value=1000),
+            self.assertRaises(ProtocolError) as caught,
+        ):
+            await self.poll()
+        self.assertEqual(caught.exception.retry_delay(), 121)
+        with self.assertRaises(ProtocolError):
+            await self.client.start("token", "issue")
+        self.assertEqual(len(self.requests), 1)
+
     async def test_only_explicit_activity_types_cross_the_boundary(self) -> None:
         with self.assertRaises(ValueError):
             await self.client.publish("token", "session", "tool_call", "private")

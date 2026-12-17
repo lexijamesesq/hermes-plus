@@ -102,7 +102,7 @@ async def exercise(
     assert not (await call("start", start, ended=True)).get("accepted")
     assert not (await call("start", start, stopped=True)).get("accepted")
     assert not records
-    if case in ("issue-origin-stop", "issue-origin-control"):
+    if case.startswith(("issue-origin-", "issue-controls-")):
         listener = platform_registry.create_adapter(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
         )
@@ -135,7 +135,20 @@ async def exercise(
             async with asyncio.timeout(15):
                 await changed.wait()
                 assert changes == ["before"]
-                if case == "issue-origin-stop":
+                if case == "issue-controls-disconnect":
+                    await listener.disconnect()
+                elif case.startswith("issue-controls-"):
+                    while sum("query Read(" in r["query"] for r in records) < 3:
+                        await asyncio.sleep(0.05)
+                    if case == "issue-controls-restored":
+                        while sum("query Read(" in r["query"] for r in records) < 4:
+                            await asyncio.sleep(0.05)
+                    if case == "issue-controls-slow":
+                        # The last good check expires while the next request is in flight.
+                        await asyncio.sleep(6)
+                    # Allow the listener to receive the HTTP error.
+                    await asyncio.sleep(0.1)
+                elif case == "issue-origin-stop":
                     stop = prompt("stop")
                     stop["signal"] = "stop"
                     prompts.insert(0, stop)
@@ -146,8 +159,17 @@ async def exercise(
             proceed.set()
             assert (await task).get("accepted")
             assert changes == (
-                ["before"] if case == "issue-origin-stop" else ["before", "after"]
-            ), "The pickup turn changed the source after Stop"
+                ["before", "after"]
+                if case in ("issue-origin-control", "issue-controls-restored")
+                else ["before"]
+            ), "The pickup turn changed the source without operator control"
+            if case == "issue-controls-503":
+                async with asyncio.timeout(12):
+                    while len(writes()) == 3:
+                        await asyncio.sleep(0.05)
+                assert writes()[-1]["content"]["type"] == "elicitation"
+                assert "blocked" in writes()[-1]["content"]["body"]
+                assert changes == ["before"]
             return
         finally:
             proceed.set()

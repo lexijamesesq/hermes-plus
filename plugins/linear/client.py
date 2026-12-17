@@ -1,6 +1,8 @@
 """Minimal asynchronous client for Linear agent sessions."""
 
-from collections.abc import Sequence
+import time
+from math import ceil
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -116,13 +118,42 @@ def _closed(record: dict[str, Any], issue_archived: Any = None) -> bool:
     return closed
 
 
+@dataclass
+class RateLimit:
+    """One app user shares a budget across the listener and issue tools."""
+
+    until: float = 0
+
+    def throttle(self, headers: Mapping[str, str]) -> ProtocolError:
+        delay = headers.get("Retry-After", "")
+        seconds = (
+            int(delay) if delay.isascii() and delay.isdigit() and len(delay) < 10 else 0
+        )
+        for resource in ("Requests", "Endpoint-Requests", "Complexity"):
+            prefix = "X-RateLimit-" + resource
+            reset = headers.get(prefix + "-Reset", "")
+            if (
+                headers.get(prefix + "-Remaining") == "0"
+                and reset.isascii()
+                and reset.isdigit()
+                and len(reset) <= 14
+            ):
+                seconds = max(seconds, ceil(int(reset) / 1000 - time.time()))
+        self.until = max(self.until, time.monotonic() + max(60, seconds))
+        return ProtocolError("Linear rate limit", str(seconds or 60))
+
+
 class Linear:
-    def __init__(self, session: ClientSession):
+    def __init__(self, session: ClientSession, budget: RateLimit | None = None):
         self.session = session
+        self.budget = budget or RateLimit()
 
     async def _request(
         self, token: str, query: str, variables: dict[str, object], field: str | None
     ) -> dict[str, Any]:
+        remaining = self.budget.until - time.monotonic()
+        if remaining > 0:
+            raise ProtocolError("Linear rate limit", str(ceil(remaining)))
         try:
             async with self.session.post(
                 "https://api.linear.app/graphql",
@@ -131,6 +162,8 @@ class Linear:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
+                if response.status == 429:
+                    raise self.budget.throttle(response.headers)
                 if response.status in (401, 403) and query in (READ, VERIFY):
                     raise AccessDenied(
                         "Linear refused access", response.headers.get("Retry-After")

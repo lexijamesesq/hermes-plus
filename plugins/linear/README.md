@@ -83,6 +83,26 @@ Keep the profile private. It stores public updates and operator input locally
 while the issue is active. Completion drops that working history from plugin
 state. Hermes retains its own conversation history.
 
+### When Linear cannot be reached
+
+Keep the listener running. Before a tool can change another system, the
+gateway must have checked the issue for instructions within the last ten
+seconds using the current account. A failed check, disconnected listener
+or pending instruction blocks new changes. A tool that already started
+can still finish. Only explicitly configured verification tools may read
+through a gap in connectivity.
+
+The gateway normally checks active work every five seconds. After a quiet
+check with no active turn it waits about ten seconds. Network latency,
+long histories and provider limits can delay checks. If the control check
+expires, work waits for a fresh read. A refused read backs off for that
+issue. Rate limits apply across the app user's requests in this gateway.
+
+When access returns, the listener checks Stop and other instructions first.
+A live turn can continue after a clean check. If it ended with an action
+blocked, look for a question on the issue. The gateway never automatically
+replays the refused call. A disabled gateway cannot deliver its own alerts.
+
 ### Stop and recovery
 
 When the listener sees Stop, the plugin blocks further issue publications

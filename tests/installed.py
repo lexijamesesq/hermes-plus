@@ -39,7 +39,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         "workspace": "workspace",
                         "app": "app",
                         "operator": "operator",
-                        "verification_tools": ["read_fixture"],
+                        "verification_tools": ["read_fixture", "read_queue"],
                         "origins": {"slack": ["owner"]},
                     }
                 }
@@ -179,6 +179,17 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentActivityCreate": {"success": True}}
         else:
             listening = sum(r["query"] == query for r in records) > 2
+            if (
+                case.startswith("issue-controls-")
+                and case != "issue-controls-disconnect"
+                and sum(r["query"] == query for r in records) == 3
+            ):
+                if case == "issue-controls-slow":
+                    await asyncio.sleep(9)
+                elif case == "issue-controls-restored":
+                    return web.Response(status=503)
+                else:
+                    return web.Response(status=int(case.split("-")[-1]))
             if case == "issue-refused" and listening:
                 return web.Response(status=403)
             if (
@@ -254,6 +265,12 @@ if __name__ == "__main__":
         "issue-direction",
         "issue-resume",
         "issue-origin-stop",
+        "issue-controls-403",
+        "issue-controls-429",
+        "issue-controls-503",
+        "issue-controls-slow",
+        "issue-controls-restored",
+        "issue-controls-disconnect",
         "issue-origin-control",
         "issue-effect",
         "issue-source",
