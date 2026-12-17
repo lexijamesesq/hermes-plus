@@ -80,9 +80,10 @@ workflow accepts same-repository heads. Report vulnerabilities
 The shared workflow owns scanning, classification and PR review. Functional
 changes also run `make consumer-smoke` in Package Validation against the
 authenticated head in an isolated read-only job. Mechanical and documentation
-changes skip that job. The local pre-push hook runs strict type checking for
-plugin, test and build changes. Run the full behavior suite locally before
-independent validation. Hosted review is the final check.
+changes skip that job. The local pre-push hook runs unit tests,
+manifest validation and strict type checking for plugin, test and build
+changes. Contributors run the full installed suite locally before independent
+validation. Hosted review is the final check.
 
 ## Release responsibility
 
