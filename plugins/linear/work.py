@@ -446,7 +446,7 @@ def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
         turn_id: str = "",
         **_: Any,
     ) -> Any:
-        from .steering import admission, authorize_tool, tool_returned
+        from .steering import ControlBlocked, admission, authorize_tool, tool_returned
 
         from gateway.session_context import get_session_env
         from . import PLATFORM
@@ -489,10 +489,8 @@ def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
                         if mark and mark.mode != "work"
                         else "Issue work is paused"
                     )
-        except PermissionError:
-            return reject(
-                "Linear controls unavailable. No action started. Wait for a successful instruction check before continuing."
-            )
+        except ControlBlocked as exc:
+            return reject(str(exc))
         except Exception:
             return reject("Cannot verify issue work. Check the saved record.")
         if not issue_tool:

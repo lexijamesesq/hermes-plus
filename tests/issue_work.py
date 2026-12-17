@@ -163,6 +163,16 @@ async def exercise(
                 if case in ("issue-origin-control", "issue-controls-restored")
                 else ["before"]
             ), "The pickup turn changed the source without operator control"
+            if case in ("issue-controls-absent", "issue-controls-delivered"):
+                async with asyncio.timeout(24):
+                    while not any("query CheckActivity" in r["query"] for r in records):
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(1)
+                notices = writes()[3:]
+                assert len(notices) == (2 if case == "issue-controls-absent" else 1), (
+                    "missing or duplicated recovery question"
+                )
+                assert notices[0] == notices[-1] and changes == ["before"]
             if case == "issue-controls-503":
                 async with asyncio.timeout(12):
                     while len(writes()) == 3:

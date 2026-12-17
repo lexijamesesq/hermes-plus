@@ -102,6 +102,10 @@ def admit_turn(ctx: "PluginContext") -> None:
             mark.started = True
 
 
+class ControlBlocked(Exception):
+    """Safe direction for the turn whose next change was refused."""
+
+
 class OperatorControl:
     """Only a live listener with a recent, verified read can admit new effects."""
 
@@ -110,7 +114,7 @@ class OperatorControl:
         self.budget = RateLimit()
         self._lock = Lock()
         self._since = monotonic()
-        self._checked: dict[str, tuple[float, str]] = {}
+        self._checked: dict[str, tuple[float, str | None]] = {}
         self.pickup_active: Callable[[str], bool] = lambda issue: False
 
     def connected(self) -> bool:
@@ -129,11 +133,15 @@ class OperatorControl:
         # An older request may finish after a refusal or a reconnect.
         with self._lock:
             if started >= max(self._since, self._checked.get(key, (0, ""))[0]):
-                self._checked[key] = (started, digest(token) if token else "")
+                self._checked[key] = (started, digest(token) if token else None)
 
     def current(self, key: str, operator: str) -> bool:
         with self._lock:
             last = self._checked.get(key)
+        if last and last[1] is None:
+            raise ControlBlocked(
+                "A Linear instruction is waiting. End this turn so Hermes can handle it."
+            )
         return bool(
             last
             and self.connected()
@@ -182,7 +190,9 @@ def authorize_tool(
         if not control.current(key, ctx.get_config("operator")):
             saved["missed_control"] = True
             store.set(key, saved)
-            raise PermissionError("Linear controls unavailable")
+            raise ControlBlocked(
+                "Linear controls unavailable. No action started. Wait for a successful instruction check before continuing."
+            )
         saved.pop("missed_control", None)
         pending = saved.setdefault("effect", {})
         if not isinstance(pending, dict):
@@ -697,7 +707,7 @@ class Steering(BasePlatformAdapter):
                 return
             if saved.get("notice"):
                 receipt = saved["notice"]
-                if not await api.check_activity(
+                delivered = await api.check_activity(
                     token,
                     receipt["id"],
                     session=sid,
@@ -707,7 +717,17 @@ class Steering(BasePlatformAdapter):
                     body=receipt["body"],
                     final=receipt.get("kind") != "elicitation",
                     asking=receipt.get("kind") == "elicitation",
-                ):
+                )
+                if delivered is None:
+                    self.check_grant(token)
+                    await api.publish(
+                        token,
+                        sid,
+                        receipt["kind"],
+                        receipt["body"],
+                        activity_id=receipt["id"],
+                    )
+                elif not delivered:
                     raise ProtocolError("Unconfirmed control notice")
                 del saved["notice"]
                 store.set(key, saved)

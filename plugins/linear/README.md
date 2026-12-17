@@ -103,7 +103,10 @@ issue. Rate limits apply across the app user's requests in this gateway.
 When access returns, the listener checks Stop and other instructions first.
 A live turn can continue after a clean check. If it ended with an action
 blocked, look for a question on the issue. The gateway never automatically
-replays the refused call. A disabled gateway cannot deliver its own alerts.
+replays the refused call. If a notice fails, the listener checks its ID
+on the session, including archived activities. Only a confirmed absence
+allows another attempt with the same ID. Fresh input takes priority.
+A disabled gateway cannot deliver its own alerts.
 
 ### Stop and recovery
 

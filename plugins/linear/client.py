@@ -45,15 +45,19 @@ query CheckPlan($session: String!) {
 }
 """
 CHECK_ACTIVITY = """
-query CheckActivity($id: String!) {
-  agentActivity(id: $id) {
-    id archivedAt ephemeral signal user { id }
-    agentSession { id issue { id } appUser { id organization { id } } }
-    content {
-      __typename
-      ... on AgentActivityResponseContent { body }
-      ... on AgentActivityThoughtContent { body }
-      ... on AgentActivityElicitationContent { body }
+query CheckActivity($session: String!, $id: ID!) {
+  agentSession(id: $session) {
+    id issue { id } appUser { id organization { id } }
+    activities(first: 1, includeArchived: true, filter: {id: {eq: $id}}) {
+      nodes {
+        id archivedAt ephemeral signal user { id }
+        content {
+          __typename
+          ... on AgentActivityResponseContent { body }
+          ... on AgentActivityThoughtContent { body }
+          ... on AgentActivityElicitationContent { body }
+        }
+      }
     }
   }
 }
@@ -316,22 +320,34 @@ class Linear:
         final: bool,
         asking: bool,
         recovery: bool = False,
-    ) -> bool:
-        row = await self._request(
-            token, CHECK_ACTIVITY, {"id": activity_id}, "agentActivity"
+    ) -> bool | None:
+        """Return None only when the scoped session has no such activity."""
+        target = await self._request(
+            token,
+            CHECK_ACTIVITY,
+            {"id": activity_id, "session": session},
+            "agentSession",
         )
         try:
-            target = row["agentSession"]
+            if (
+                target["id"] != session
+                or target["issue"]["id"] != issue
+                or target["appUser"]["id"] != app
+                or target["appUser"]["organization"]["id"] != workspace
+            ):
+                raise ProtocolError("Unexpected activity session")
+            nodes = target["activities"]["nodes"]
+            if nodes == []:
+                return None
+            if not isinstance(nodes, list) or len(nodes) != 1:
+                raise ProtocolError("Invalid activity evidence")
+            row = nodes[0]
             return bool(
                 row["id"] == activity_id
                 and row["archivedAt"] is None
                 and row["ephemeral"] is False
                 and row["signal"] == ("select" if recovery else None)
                 and row["user"]["id"] == app
-                and target["id"] == session
-                and target["issue"]["id"] == issue
-                and target["appUser"]["id"] == app
-                and target["appUser"]["organization"]["id"] == workspace
                 and row["content"]["__typename"]
                 == (
                     "AgentActivityResponseContent"
