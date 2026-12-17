@@ -3,7 +3,19 @@
 import re
 from dataclasses import dataclass, field
 from threading import Event
-from typing import NotRequired, TypeGuard, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypeGuard, TypedDict
+
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins_state import PluginState
+
+
+def read_state(store: "PluginState", key: str) -> Any:
+    """A second read cannot tell us whether the first one failed."""
+    try:
+        return store.get(key)
+    except (ValueError, RuntimeError):
+        raise OSError("Linear profile state unreadable") from None
 
 
 class Record(TypedDict):

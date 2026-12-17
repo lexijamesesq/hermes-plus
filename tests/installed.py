@@ -133,6 +133,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case.startswith("limited-create"):
                 return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
+                "notice-unreadable",
+                "notice-health",
                 "interrupted",
                 "notice-retry",
                 "notice-partial",
@@ -176,6 +178,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-result-backoff":
                     return web.Response(status=429, headers={"Retry-After": "300"})
                 return web.json_response({"errors": [{"message": "unknown outcome"}]})
+            if case == "settle-contention" and "Sample verified." in json.dumps(body):
+                import fcntl
+
+                fcntl.flock(activity_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                failed.append("busy")
             data = {"agentActivityCreate": {"success": True}}
         elif "query Readback" in query:
             if (
@@ -330,6 +337,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 assert "LINEAR_AGENT_TOKEN" not in child
                 assert child["HERMES_HOME"] == str(home)
                 notices.append(kwargs["input"])
+                if case == "notice-health" and len(notices) == 2:
+                    raise subprocess.TimeoutExpired(
+                        command, 30, output="PRIVATE_TIMEOUT"
+                    )
+                if case == "notice-health" and len(notices) == 1:
+                    return subprocess.CompletedProcess(
+                        command, 0, '{"success":true,"skipped":true}', ""
+                    )
                 if case == "notice-timeout" and len(notices) == 1:
                     raise subprocess.TimeoutExpired(command, 30)
                 if len(notices) == 1:
@@ -500,6 +515,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await adapter.disconnect()
                 return
             if case in {
+                "notice-unreadable",
+                "notice-health",
                 "interrupted",
                 "notice-retry",
                 "notice-partial",
@@ -515,6 +532,82 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 await adapter.disconnect()
                 restarted = make()
+                if case == "notice-unreadable":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                    from gateway.status import flush_runtime_status, read_runtime_status
+
+                    state = restarted.store.path
+                    previous = state.read_bytes()
+                    state.write_text("PRIVATE_DAMAGED")
+                    assert await restarted.connect()
+                    assert restarted.send_path_degraded
+                    assert flush_runtime_status()
+                    row = (read_runtime_status() or {})["platforms"]["linearsessions"]
+                    assert row.get("needs_attention") and "PRIVATE" not in json.dumps(
+                        row
+                    )
+                    state.write_bytes(previous)
+                    assert restarted.listener
+                    await asyncio.wait_for(restarted.listener, timeout=5)
+                    assert len(notices) == 1 and not restarted.send_path_degraded
+                    await restarted.disconnect()
+                    assert flush_runtime_status()
+                    return
+                if case == "notice-health":
+                    from gateway.status import flush_runtime_status, read_runtime_status
+                    import time
+
+                    base = time.time()
+
+                    def status() -> dict[str, Any]:
+                        assert flush_runtime_status()
+                        snapshot = read_runtime_status()
+                        assert snapshot
+                        return cast(
+                            dict[str, Any], snapshot["platforms"]["linearsessions"]
+                        )
+
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                    for step, offset in enumerate((0, 310, 620)):
+                        fresh = make()
+                        with patch("time.time", return_value=base + offset):
+                            assert await fresh.connect()
+                            assert status()["state"] == "retrying", (
+                                "Restart hid a pending notice"
+                            )
+                            async with asyncio.timeout(4):
+                                while len(notices) <= step:
+                                    await asyncio.sleep(0.01)
+                                while not (
+                                    fresh.send_path_degraded
+                                    if step < 2
+                                    else fresh.store.get("notice_sent")
+                                ):
+                                    assert fresh.listener and not fresh.listener.done()
+                                    await asyncio.sleep(0.01)
+                            row = status()
+                            if step < 2:
+                                assert (
+                                    row["state"] == "retrying"
+                                    and row["needs_attention"]
+                                )
+                                assert "notice" in row[
+                                    "error_code"
+                                ] and "PRIVATE" not in json.dumps(row)
+                            else:
+                                assert row["state"] == "connected" and not row.get(
+                                    "needs_attention"
+                                )
+                                assert not fresh.send_path_degraded
+                            await fresh.disconnect()
+                    assert (
+                        len(notices) == 3
+                        and sum(
+                            "agentSessionCreateOnIssue" in r["query"] for r in records
+                        )
+                        == 1
+                    )
+                    return
                 if case == "notice-profile":
                     from hermes_constants import set_hermes_home_override
 
@@ -679,9 +772,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
                 with patch.object(
                     adapter.store, "set", side_effect=OSError("PRIVATE_DISK")
-                ) as failed:
+                ) as failed_write:
                     await adapter.poll()
-                    assert failed.called
+                    assert failed_write.called
                 await adapter.poll()
                 await adapter.disconnect()
                 await make().poll()
@@ -784,7 +877,97 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     prompts.insert(0, prompt("stop", True))
                 if case == "gateway-edit":
                     prompts[0]["content"]["body"] = "PRIVATE_EDIT"
-                if case.startswith("gateway-storage"):
+                if case == "gateway-shutdown-corrupt":
+                    path = adapter.store.path
+                    saved = path.read_bytes()
+                    path.write_text("PRIVATE_BROKEN_SHUTDOWN")
+                    try:
+                        await adapter.disconnect()
+                    finally:
+                        path.write_bytes(saved)
+                    assert not tool(
+                        "confirm",
+                        platform="linearsessions",
+                        chat_id="chat",
+                        user_id="operator",
+                        message_id="answer",
+                    )
+                    await make().poll()
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert len(notices) == 1 and "storage" in notices[0]
+                elif case == "gateway-fleeting":
+                    path = adapter.store.path
+                    saved = path.read_bytes()
+                    real_get = adapter.store.get
+                    injected = False
+
+                    def briefly_broken(key: str) -> Any:
+                        nonlocal injected
+                        if asyncio.current_task() is adapter.listener and not injected:
+                            injected = True
+                            path.write_text("PRIVATE_CORRUPTION")
+                            try:
+                                return real_get(key)
+                            finally:
+                                path.write_bytes(saved)
+                        return real_get(key)
+
+                    sleep = asyncio.sleep
+
+                    async def tick(delay: float) -> None:
+                        await sleep(
+                            0 if asyncio.current_task() is adapter.listener else delay
+                        )
+
+                    with (
+                        patch.object(adapter.store, "get", side_effect=briefly_broken),
+                        patch("asyncio.sleep", tick),
+                    ):
+                        assert await adapter.connect()
+                        assert adapter.listener
+                        await asyncio.wait_for(adapter.listener, timeout=5)
+                    assert injected and not adapter.has_fatal_error
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert not tool(
+                        "confirm",
+                        platform="linearsessions",
+                        chat_id="chat",
+                        user_id="operator",
+                        message_id="answer",
+                    )
+                    await make().poll()
+                elif case == "gateway-unreadable":
+                    path = adapter.store.path
+                    intact = path.read_bytes()
+                    slept = asyncio.sleep
+                    restored = False
+
+                    async def restore(delay: float) -> None:
+                        nonlocal restored
+                        if asyncio.current_task() is adapter.listener:
+                            if not restored:
+                                assert cancelled.is_set() or notices
+                                assert adapter.send_path_degraded
+                                path.write_bytes(intact)
+                                restored = True
+                            await slept(0)
+                        else:
+                            await slept(delay)
+
+                    path.write_text("PRIVATE_BROKEN_STATE")
+                    try:
+                        with patch("asyncio.sleep", restore):
+                            assert await adapter.connect()
+                            assert adapter.listener
+                            await asyncio.wait_for(adapter.listener, timeout=5)
+                            assert restored and not adapter.has_fatal_error
+                    finally:
+                        if not restored:
+                            path.write_bytes(intact)
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert not adapter.send_path_degraded
+                    await make().poll()
+                elif case.startswith("gateway-storage"):
                     save = adapter.store.set
 
                     def fail_save(name: str, value: object) -> None:
@@ -986,6 +1169,80 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "recover-stop":
                     prompts.insert(0, prompt("stop", True))
                 adapter = make()
+            if case.startswith("settle-"):
+                import sqlite3
+                from contextlib import closing
+
+                failed: list[str] = []
+                save = adapter.store.set
+
+                def fail_done(key: str, value: object) -> None:
+                    if (
+                        key == "run"
+                        and isinstance(value, dict)
+                        and value.get("phase") == "done"
+                        and not failed
+                    ):
+                        failed.append(key)
+                        raise OSError("PRIVATE_DISK")
+                    save(key, value)
+
+                ledger_file = adapter.store.data_dir / "receipts.sqlite3"
+                if case == "settle-contention":
+                    (activity_file,) = (
+                        p
+                        for p in ledger_file.parent.glob("*.lock")
+                        if p.name != "session.lock" and len(p.stem) == 64
+                    )
+                    activity_lock = patches.enter_context(activity_file.open("ab"))
+                elif case == "settle-ledger":
+                    with closing(sqlite3.connect(ledger_file)) as db:
+                        db.execute(
+                            "CREATE TRIGGER outage BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT,'PRIVATE_DISK'); END"
+                        )
+                else:
+                    patches.enter_context(
+                        patch.object(adapter.store, "set", side_effect=fail_done)
+                    )
+                original_sleep = asyncio.sleep
+
+                async def recover_disk(delay: float) -> None:
+                    if asyncio.current_task() is adapter.listener:
+                        if case == "settle-contention" and not activity_lock.closed:
+                            assert (
+                                failed
+                                and adapter.store.get("run")["phase"] == "finishing"
+                            )
+                            activity_lock.close()
+                        if case == "settle-ledger" and not failed:
+                            with closing(sqlite3.connect(ledger_file)) as db:
+                                db.execute("DROP TRIGGER outage")
+                            failed.append("ledger")
+                        await original_sleep(0)
+                    else:
+                        await original_sleep(delay)
+
+                with patch("asyncio.sleep", recover_disk):
+                    assert await adapter.connect()
+                    assert adapter.listener
+                    await asyncio.wait_for(adapter.listener, timeout=5)
+                assert failed and not notices and not adapter.has_fatal_error
+                assert (
+                    adapter.store.get("run")["phase"] == "done"
+                    and not adapter.send_path_degraded
+                )
+                with closing(sqlite3.connect(ledger_file)) as db:
+                    assert db.execute("SELECT settled FROM receipts").fetchall() == [
+                        (1,)
+                    ]
+                assert sum("query Readback" in r["query"] for r in records) == 1
+                await adapter.disconnect()
+                await make().poll()
+                assert (
+                    len(delivered) == 1
+                    and json.dumps(records).count("Sample verified.") == 1
+                )
+                return
             if case.startswith("lost-result") or case.startswith("lost-completion"):
                 try:
                     await adapter.poll()
@@ -1284,6 +1541,8 @@ if __name__ == "__main__":
         "wrong-issue",
         "stop",
         "interrupted",
+        "notice-unreadable",
+        "notice-health",
         "notice-retry",
         "notice-partial",
         "notice-error",
@@ -1330,6 +1589,12 @@ if __name__ == "__main__":
         "gateway-denied",
         "gateway-storage",
         "gateway-storage-read",
+        "gateway-unreadable",
+        "gateway-fleeting",
+        "gateway-shutdown-corrupt",
+        "settle-profile",
+        "settle-ledger",
+        "settle-contention",
         "gateway-storage-final",
         "gateway-storage-refusal",
         "gateway-edit",

@@ -85,7 +85,7 @@ class Receipts:
                         key,
                     ).rowcount
                 if not created:
-                    if reconcile is None or not self._pending(db, key):
+                    if reconcile is None or self._status(db, key) != 0:
                         return
                     evidence = reconcile()
                     if evidence is Evidence.COMPLETED:
@@ -108,7 +108,7 @@ class Receipts:
             )
 
     @staticmethod
-    def _pending(db: sqlite3.Connection, key: Activity) -> bool:
+    def _status(db: sqlite3.Connection, key: Activity) -> int | None:
         row: tuple[int] | None = db.execute(
             """
             SELECT settled FROM receipts
@@ -116,7 +116,12 @@ class Receipts:
         """,
             key,
         ).fetchone()
-        return row == (0,)
+        return row[0] if row else None
+
+    def settled(self, key: Activity) -> bool:
+        """A busy activity may be absent from unresolved while still pending."""
+        with closing(sqlite3.connect(self.path)) as db:
+            return self._status(db, key) == 1
 
     def unresolved(self) -> set[Activity]:
         """Return an advisory snapshot. Only dispatch may authorize another send."""
@@ -128,6 +133,6 @@ class Receipts:
             for row in rows:
                 key = Activity(*row)
                 with self._ownership(key) as acquired:
-                    if acquired and self._pending(db, key):
+                    if acquired and self._status(db, key) == 0:
                         result.add(key)
         return result

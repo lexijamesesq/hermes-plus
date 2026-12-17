@@ -137,6 +137,22 @@ provider delay exceeds five minutes during an uncertain publication, the
 adapter requests review without waiting out the delay or contacting Linear
 early.
 
+### Monitoring recovery
+
+Watch the Hermes runtime status for the `linearsessions` platform. While a
+notice is outstanding or the profile is unreadable, the listener reports
+`retrying` with `needs_attention` and code `linear_notice_pending`. A new
+adapter checks persisted delivery state before reporting a healthy connection.
+Successful delivery or verified completion clears a pending notice once
+storage recovers. A failed profile read during active work revokes local
+confirmation and requests a gateway interruption.
+
+Use an independent observer in the gateway's PID namespace. Check the
+profile's live gateway process as well as the platform status. A dead process
+can leave a snapshot marked `running`. Treat missing or stale observations
+as unknown. The status file can share a storage failure with the profile.
+The plugin does not install a monitor or guarantee notification delivery.
+
 ### When automatic recovery cannot decide
 
 The running adapter uses `hermes send` with the configured recovery target.

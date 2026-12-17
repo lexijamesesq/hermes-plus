@@ -9,6 +9,10 @@ import subprocess
 import time
 from typing import TYPE_CHECKING
 
+from .state import read_state
+
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_state import PluginState
@@ -48,9 +52,13 @@ def deliver(target: str, text: str) -> bool:
             timeout=30,
         )
         payload = json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        log.warning("Linear recovery notice timed out. Delivery is unknown.")
         return False
-    return (
+    except (OSError, ValueError):
+        log.warning("Linear recovery notice lacked a usable delivery receipt.")
+        return False
+    accepted = (
         result.returncode == 0
         and isinstance(payload, dict)
         and payload.get("success") is True
@@ -58,6 +66,9 @@ def deliver(target: str, text: str) -> bool:
         and not payload.get("skipped")
         and not payload.get("partial_success")
     )
+    if not accepted:
+        log.warning("Hermes did not confirm the Linear recovery notice.")
+    return accepted
 
 
 def notice_due(
@@ -66,7 +77,7 @@ def notice_due(
     """Use the same retry clock for settlement and delivery."""
     if guard.retry_at:
         return time.monotonic() >= guard.retry_at
-    until = store.get("notice_after")
+    until = read_state(store, "notice_after")
     if not isinstance(until, (float, int)):
         return not retry_only
     now = time.time()
@@ -77,7 +88,7 @@ async def notify(
     store: "PluginState", target: str, phase: str, guard: "Cancellation"
 ) -> bool:
     """Called under the profile lock. One conversation per disposable profile."""
-    if store.get("notice_sent") is True:
+    if read_state(store, "notice_sent") is True:
         return True
     if not notice_due(store, guard, retry_only=False):
         return False
@@ -98,17 +109,13 @@ async def notify(
         store.set("notice_after", time.time() + 300)
         guard.retry_at = 0
     except (OSError, ValueError, RuntimeError):
-        logging.getLogger(__name__).error(
-            "Unable to save recovery retry time. Using local timer."
-        )
+        log.error("Unable to save recovery retry time. Using local timer.")
         guard.retry_at = time.monotonic() + 300
     if await asyncio.to_thread(deliver, target, message):
         try:
             store.set("notice_sent", True)
         except (OSError, ValueError, RuntimeError):
-            logging.getLogger(__name__).error(
-                "Recovery delivered. Receipt persistence pending."
-            )
+            log.error("Recovery delivered. Receipt persistence pending.")
             guard.warned = True
         return True
     return False

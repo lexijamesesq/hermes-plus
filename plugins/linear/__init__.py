@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .state import Cancellation, valid_record
+from .state import Cancellation, read_state, valid_record
 from .notice import validate_target
 
 if TYPE_CHECKING:
@@ -45,11 +45,16 @@ def can_connect(store: "PluginState") -> bool:
     from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
 
-    return not serves_routed_profile() and bool(
-        get_scoped_secret("LINEAR_AGENT_TOKEN")
-        or store.get("run")
-        or store.get("request")
-    )
+    if serves_routed_profile():
+        return False
+    if get_scoped_secret("LINEAR_AGENT_TOKEN"):
+        return True
+    try:
+        return bool(read_state(store, "run") or read_state(store, "request"))
+    except OSError:
+        # Let the listener report unreadable state and wait for recovery.
+        # No provider request is possible without a credential.
+        return True
 
 
 def register(ctx: "PluginContext") -> None:
