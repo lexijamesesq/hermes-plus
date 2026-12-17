@@ -127,6 +127,9 @@ async def exercise(
             await listener.disconnect()
         if case == "issue-provider-timeout":
             await asyncio.sleep(7)
+            assert listener.listening.credentials.current == "", (
+                "Late token became active"
+            )
             assert len(writes()) == 3
             return
         # Reconnect with a fresh adapter instead of sleeping through refusal backoff.
