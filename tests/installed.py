@@ -39,7 +39,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         "workspace": "workspace",
                         "app": "app",
                         "operator": "operator",
-                        "verification_tools": ["read_fixture"],
+                        "webhook_wake": case.startswith("issue-origin-wake"),
+                        "verification_tools": ["read_fixture", "read_queue"],
                         "origins": {"slack": ["owner"]},
                     }
                 }
@@ -83,25 +84,29 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if "agentActivityCreate" in row["query"]
                 and row["variables"]["input"]["id"] == body["variables"]["id"]
             )
+            activity = {
+                "id": receipt["id"],
+                "ephemeral": False,
+                "archivedAt": None,
+                "signal": receipt.get("signal"),
+                "user": {"id": "app"},
+                "content": {
+                    "__typename": "AgentActivity"
+                    + receipt["content"]["type"].capitalize()
+                    + "Content",
+                    "body": "other result"
+                    if case == "issue-false-match"
+                    else receipt["content"]["body"],
+                },
+            }
+
             data = {
-                "agentActivity": {
-                    "id": receipt["id"],
-                    "ephemeral": False,
-                    "archivedAt": None,
-                    "signal": receipt.get("signal"),
-                    "user": {"id": "app"},
-                    "agentSession": {
-                        "id": "chat",
-                        "issue": {"id": "issue"},
-                        "appUser": owner,
-                    },
-                    "content": {
-                        "__typename": "AgentActivity"
-                        + receipt["content"]["type"].capitalize()
-                        + "Content",
-                        "body": "other result"
-                        if case == "issue-false-match"
-                        else receipt["content"]["body"],
+                "agentSession": {
+                    "id": "chat",
+                    "issue": {"id": "issue"},
+                    "appUser": owner,
+                    "activities": {
+                        "nodes": [] if case == "issue-controls-absent" else [activity]
                     },
                 }
             }
@@ -161,6 +166,12 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
             if (
+                case in ("issue-controls-absent", "issue-controls-delivered")
+                and body["variables"]["input"]["content"]["type"] == "elicitation"
+                and sum("agentActivityCreate" in r["query"] for r in records) == 2
+            ):
+                return web.Response(status=503)
+            if (
                 case == "issue-notice-input"
                 and body["variables"]["input"]["content"]["type"] == "response"
             ):
@@ -179,7 +190,22 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentActivityCreate": {"success": True}}
         else:
             listening = sum(r["query"] == query for r in records) > 2
-            if case == "issue-refused" and listening:
+            if (
+                case.startswith("issue-controls-")
+                and case != "issue-controls-disconnect"
+                and sum(r["query"] == query for r in records) == 3
+            ):
+                if case == "issue-controls-slow":
+                    await asyncio.sleep(9)
+                elif case in (
+                    "issue-controls-restored",
+                    "issue-controls-absent",
+                    "issue-controls-delivered",
+                ):
+                    return web.Response(status=503)
+                else:
+                    return web.Response(status=int(case.split("-")[-1]))
+            if case in ("issue-refused", "issue-origin-wake-refused") and listening:
                 return web.Response(status=403)
             if (
                 case == "issue-read-outage"
@@ -254,6 +280,17 @@ if __name__ == "__main__":
         "issue-direction",
         "issue-resume",
         "issue-origin-stop",
+        "issue-origin-wake",
+        "issue-origin-wake-return",
+        "issue-origin-wake-refused",
+        "issue-controls-403",
+        "issue-controls-429",
+        "issue-controls-503",
+        "issue-controls-absent",
+        "issue-controls-delivered",
+        "issue-controls-slow",
+        "issue-controls-restored",
+        "issue-controls-disconnect",
         "issue-origin-control",
         "issue-effect",
         "issue-source",

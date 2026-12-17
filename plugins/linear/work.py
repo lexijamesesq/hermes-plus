@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import logging
+from time import monotonic
 import unicodedata
 from collections.abc import Callable
 from uuid import uuid4
@@ -18,6 +19,7 @@ from .client import AccessDenied, Linear, ProtocolError, SessionClosed
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
+    from .steering import OperatorControl
 
 
 # One gateway per profile. A new process cannot inherit an origin turn.
@@ -160,6 +162,7 @@ def confirm(saved: dict[str, Any], change: Change) -> None:
     ):
         raise ProtocolError("Mismatched pending change")
     saved.pop("pending", None)
+    saved.pop("missed_control", None)
     if not change.asking:
         saved["checklist"] = digest([content for content, _ in change.steps])
         saved["plan"] = [{"content": c, "status": s} for c, s in change.steps]
@@ -197,6 +200,7 @@ async def submit(
     change: Change,
     active: Callable[[], bool],
     bind: Callable[[Pickup], bool],
+    listening: "OperatorControl",
 ) -> str:
     from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
@@ -283,7 +287,8 @@ async def submit(
             return reject("Revise the checklist in a progress update before completing")
         token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
         async with aiohttp.ClientSession() as http:
-            api = Linear(http)
+            api = Linear(http, listening.budget)
+            listening.invalidate(key)
             if not await api.verify(token, workspace, app, change.issue):
                 return reject("Linear account or issue unavailable")
 
@@ -303,9 +308,13 @@ async def submit(
                 checkpoint("opened")
             sid = text(saved["session"])
 
+            started = monotonic()
+
             async def allow_write() -> bool:
+                nonlocal started
                 if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
                     return False
+                started = monotonic()
                 replies = await api.prompts(
                     token,
                     workspace=workspace,
@@ -373,17 +382,27 @@ async def submit(
                 )
             confirm(saved, change)
             store.set(key, saved)
+            if not change.final and phase != "publishing":
+                listening.record_read(key, started, token)
             if mark and change.recovery == "resolved":
                 mark.mode = "work"
             return json.dumps({"accepted": True, "revision": saved["revision"]})
 
 
-def register_work(ctx: "PluginContext", listening: Event) -> None:
+def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
     from gateway.session_context import get_session_env
 
     # Only retain live turn identifiers. A tool can outlive its caller.
     turns: dict[str, Turn] = {}
     guard = Lock()
+
+    def pickup_active(issue: str) -> bool:
+        with guard:
+            return any(
+                t.pickup is not None and t.pickup.issue == issue for t in turns.values()
+            )
+
+    listening.pickup_active = pickup_active
 
     def begin(session_id: str, turn_id: str, **_: Any) -> None:
         if session_id and turn_id:
@@ -427,7 +446,7 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         turn_id: str = "",
         **_: Any,
     ) -> Any:
-        from .steering import admission, authorize_tool, tool_returned
+        from .steering import ControlBlocked, admission, authorize_tool, tool_returned
 
         from gateway.session_context import get_session_env
         from . import PLATFORM
@@ -463,13 +482,15 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                     return reject(
                         "Keep this issue in the current turn. Delegation can outlive Stop."
                     )
-                receipt = authorize_tool(ctx, work, tool_name)
+                receipt = authorize_tool(ctx, work, tool_name, listening)
                 if receipt is None:
                     return reject(
                         "Only configured read-only checks are available"
                         if mark and mark.mode != "work"
                         else "Issue work is paused"
                     )
+        except ControlBlocked as exc:
+            return reject(str(exc))
         except Exception:
             return reject("Cannot verify issue work. Check the saved record.")
         if not issue_tool:
@@ -544,7 +565,7 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                     or permit[0] != digest([session_id, name, args])
                 ):
                     return reject("Use a current Hermes tool call")
-                if operation == "ask" and not listening.is_set():
+                if operation == "ask" and not listening.connected():
                     return reject("Connect the Linear reply platform before asking")
                 owner = origin(ctx, session_id)
                 change = Change.parse(operation, args)
@@ -554,10 +575,11 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                     change,
                     lambda: (
                         permit[1]()
-                        and (not change.asking or listening.is_set())
+                        and (not change.asking or listening.connected())
                         and origin(ctx, session_id) == owner
                     ),
                     permit[2],
+                    listening,
                 )
             except (ValueError, KeyError, TypeError):
                 return reject("Check the current turn, grants and work fields")

@@ -1,6 +1,8 @@
 """Minimal asynchronous client for Linear agent sessions."""
 
-from collections.abc import Sequence
+import time
+from math import ceil
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -43,15 +45,19 @@ query CheckPlan($session: String!) {
 }
 """
 CHECK_ACTIVITY = """
-query CheckActivity($id: String!) {
-  agentActivity(id: $id) {
-    id archivedAt ephemeral signal user { id }
-    agentSession { id issue { id } appUser { id organization { id } } }
-    content {
-      __typename
-      ... on AgentActivityResponseContent { body }
-      ... on AgentActivityThoughtContent { body }
-      ... on AgentActivityElicitationContent { body }
+query CheckActivity($session: String!, $id: ID!) {
+  agentSession(id: $session) {
+    id issue { id } appUser { id organization { id } }
+    activities(first: 1, includeArchived: true, filter: {id: {eq: $id}}) {
+      nodes {
+        id archivedAt ephemeral signal user { id }
+        content {
+          __typename
+          ... on AgentActivityResponseContent { body }
+          ... on AgentActivityThoughtContent { body }
+          ... on AgentActivityElicitationContent { body }
+        }
+      }
     }
   }
 }
@@ -116,14 +122,46 @@ def _closed(record: dict[str, Any], issue_archived: Any = None) -> bool:
     return closed
 
 
+@dataclass
+class RateLimit:
+    """One app user shares a budget across the listener and issue tools."""
+
+    until: float = 0
+
+    def throttle(self, headers: Mapping[str, str]) -> ProtocolError:
+        error = ProtocolError("Linear rate limit", headers.get("Retry-After"))
+        minimum = error.retry_delay()
+        seconds = minimum
+        for resource in ("Requests", "Endpoint-Requests", "Complexity"):
+            prefix = "X-RateLimit-" + resource
+            reset = headers.get(prefix + "-Reset", "")
+            if (
+                headers.get(prefix + "-Remaining") == "0"
+                and reset.isascii()
+                and reset.isdigit()
+                and len(reset) <= 14
+            ):
+                seconds = max(seconds, ceil(int(reset) / 1000 - time.time()))
+        if not error.retry_after or seconds > minimum:
+            error.retry_after = str(seconds)
+        self.until = max(self.until, time.monotonic() + seconds)
+        return error
+
+
 class Linear:
-    def __init__(self, session: ClientSession):
+    def __init__(self, session: ClientSession, budget: RateLimit | None = None):
         self.session = session
+        self.requests = 0
+        self.budget = budget or RateLimit()
 
     async def _request(
         self, token: str, query: str, variables: dict[str, object], field: str | None
     ) -> dict[str, Any]:
+        remaining = self.budget.until - time.monotonic()
+        if remaining > 0:
+            raise ProtocolError("Linear rate limit", str(ceil(remaining)))
         try:
+            self.requests += 1
             async with self.session.post(
                 "https://api.linear.app/graphql",
                 headers={"Authorization": f"Bearer {token}"},
@@ -131,6 +169,8 @@ class Linear:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
+                if response.status == 429:
+                    raise self.budget.throttle(response.headers)
                 if response.status in (401, 403) and query in (READ, VERIFY):
                     raise AccessDenied(
                         "Linear refused access", response.headers.get("Retry-After")
@@ -281,22 +321,34 @@ class Linear:
         final: bool,
         asking: bool,
         recovery: bool = False,
-    ) -> bool:
-        row = await self._request(
-            token, CHECK_ACTIVITY, {"id": activity_id}, "agentActivity"
+    ) -> bool | None:
+        """Return None only when the scoped session has no such activity."""
+        target = await self._request(
+            token,
+            CHECK_ACTIVITY,
+            {"id": activity_id, "session": session},
+            "agentSession",
         )
         try:
-            target = row["agentSession"]
+            if (
+                target["id"] != session
+                or target["issue"]["id"] != issue
+                or target["appUser"]["id"] != app
+                or target["appUser"]["organization"]["id"] != workspace
+            ):
+                raise ProtocolError("Unexpected activity session")
+            nodes = target["activities"]["nodes"]
+            if nodes == []:
+                return None
+            if not isinstance(nodes, list) or len(nodes) != 1:
+                raise ProtocolError("Invalid activity evidence")
+            row = nodes[0]
             return bool(
                 row["id"] == activity_id
                 and row["archivedAt"] is None
                 and row["ephemeral"] is False
                 and row["signal"] == ("select" if recovery else None)
                 and row["user"]["id"] == app
-                and target["id"] == session
-                and target["issue"]["id"] == issue
-                and target["appUser"]["id"] == app
-                and target["appUser"]["organization"]["id"] == workspace
                 and row["content"]["__typename"]
                 == (
                     "AgentActivityResponseContent"

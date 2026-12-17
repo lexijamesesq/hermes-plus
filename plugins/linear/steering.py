@@ -5,7 +5,9 @@ import json
 import logging
 from uuid import uuid4
 from datetime import UTC, datetime
-from threading import Event
+from time import monotonic
+from threading import Lock
+from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -25,6 +27,7 @@ from .client import (
     Linear,
     Prompt,
     ProtocolError,
+    RateLimit,
     SessionClosed,
 )
 from .work import GATEWAY_RUN, Change, Pickup, confirm, digest, text, try_lock
@@ -99,8 +102,61 @@ def admit_turn(ctx: "PluginContext") -> None:
             mark.started = True
 
 
+class ControlBlocked(Exception):
+    """Safe direction for the turn whose next change was refused."""
+
+
+class OperatorControl:
+    """Only a live listener with a recent, verified read can admit new effects."""
+
+    def __init__(self) -> None:
+        self.listener: asyncio.Task[None] | None = None
+        self.budget = RateLimit()
+        self._lock = Lock()
+        self._since = monotonic()
+        self._checked: dict[str, tuple[float, str | None]] = {}
+        self.pickup_active: Callable[[str], bool] = lambda issue: False
+
+    def connected(self) -> bool:
+        task = self.listener
+        return task is not None and not task.done() and not task.cancelling()
+
+    def invalidate(self, key: str | None = None) -> None:
+        with self._lock:
+            if key is None:
+                self._since = monotonic()
+                self._checked.clear()
+            else:
+                self._checked[key] = (monotonic(), "")
+
+    def record_read(self, key: str, started: float, token: str | None) -> None:
+        # An older request may finish after a refusal or a reconnect.
+        with self._lock:
+            if started >= max(self._since, self._checked.get(key, (0, ""))[0]):
+                self._checked[key] = (started, digest(token) if token else None)
+
+    def current(self, key: str, operator: str) -> bool:
+        with self._lock:
+            last = self._checked.get(key)
+        if last and last[1] is None:
+            raise ControlBlocked(
+                "A Linear instruction is waiting. End this turn so Hermes can handle it."
+            )
+        return bool(
+            last
+            and self.connected()
+            and last[0] >= self.budget.until
+            and monotonic() - last[0] < 10
+            and operator == get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS")
+            and last[1] == digest(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+        )
+
+
 def authorize_tool(
-    ctx: "PluginContext", mark: Admission | Pickup, tool_name: str
+    ctx: "PluginContext",
+    mark: Admission | Pickup,
+    tool_name: str,
+    control: OperatorControl,
 ) -> str | None:
     """Record uncertainty before dispatch, even if the worker outlives Hermes."""
     private = mark if isinstance(mark, Admission) else None
@@ -131,6 +187,13 @@ def authorize_tool(
             return None
         if read_only:
             return ""
+        if not control.current(key, ctx.get_config("operator")):
+            saved["missed_control"] = True
+            store.set(key, saved)
+            raise ControlBlocked(
+                "Linear controls unavailable. No action started. Wait for a successful instruction check before continuing."
+            )
+        saved.pop("missed_control", None)
         pending = saved.setdefault("effect", {})
         if not isinstance(pending, dict):
             return None
@@ -263,12 +326,17 @@ class StopRequest(MessageEvent):
 
 class Steering(BasePlatformAdapter):
     def __init__(
-        self, config: PlatformConfig, ctx: "PluginContext", listening: Event
+        self, config: PlatformConfig, ctx: "PluginContext", listening: OperatorControl
     ) -> None:
         super().__init__(config, Platform(PLATFORM))
         self.ctx = ctx
         self.listening = listening
         self.listener: asyncio.Task[None] | None = None
+        self.webhook = ctx.get_config("webhook_wake") is True
+        self.wake = asyncio.Event()
+        self.pending: dict[str, None] = {}
+        self.refused: dict[str, float] = {}
+        self.idle: dict[str, tuple[float, str]] = {}
         self.active: dict[str, Admission] = {}
         self.controls: dict[int, asyncio.Event] = {}
 
@@ -281,13 +349,24 @@ class Steering(BasePlatformAdapter):
         ):
             return False
         if self.listener is None or self.listener.done():
+            self.listening.invalidate()
+            self.idle.clear()
             self.listener = asyncio.create_task(self.listen())
-        self.listening.set()
+            self.listener.add_done_callback(self.listener_finished)
+        self.listening.listener = self.listener
         self._mark_connected()
         return True
 
+    def listener_finished(self, task: asyncio.Task[None]) -> None:
+        if self.listening.listener is task:
+            self.listening.listener = None
+            self.listening.invalidate()
+            self._mark_disconnected()
+            log.error("Linear listener ended. Reconnect before continuing work.")
+
     async def disconnect(self) -> None:
-        self.listening.clear()
+        self.listening.listener = None
+        self.listening.invalidate()
         if self.listener:
             self.listener.cancel()
             with suppress(asyncio.CancelledError):
@@ -298,37 +377,72 @@ class Steering(BasePlatformAdapter):
         self.active.clear()
         self._mark_disconnected()
 
+    def due(self) -> list[str]:
+        now = monotonic()
+        active = []
+        quiet = []
+        for path in self.ctx.state.data_dir.glob("issue:*"):
+            key = path.name
+            idle = self.idle.get(key)
+            if idle is None or self.listening.pickup_active(idle[1]):
+                active.append(key)
+            elif idle[0] <= now:
+                quiet.append(key)
+        # Spread recovery reads across rounds so dormant issues cannot
+        # repeatedly push active turns beyond their freshness window.
+        return active + sorted(quiet, key=self.idle.__getitem__)[:2]
+
     async def listen(self) -> None:
         async with aiohttp.ClientSession() as http:
-            api = Linear(http)
-            retry_at: dict[str, float] = {}
-            clock = asyncio.get_running_loop().time
+            api = Linear(http, self.listening.budget)
+            next_round = 0.0
             while True:
-                delay = 5
+                started = monotonic()
+                regular = started >= next_round
+                before = api.requests
                 try:
-                    for path in self.ctx.state.data_dir.glob("issue:*"):
-                        if clock() < retry_at.get(path.name, 0):
+                    batch = dict.fromkeys(self.due() if regular else [])
+                    while batch or self.pending:
+                        # A wake is a hint to recheck one issue. It can neither
+                        # authorize a turn nor override the provider's delay.
+                        key = next(iter(self.pending or batch))
+                        self.pending.pop(key, None)
+                        batch.pop(key, None)
+                        if monotonic() < self.refused.get(key, 0):
                             continue
-                        retry_at.pop(path.name, None)
+                        self.refused.pop(key, None)
+                        self.idle.pop(key, None)
                         try:
-                            await self.poll(api, path.name)
+                            await self.poll(api, key)
                         except AccessDenied as exc:
+                            self.listening.invalidate(key)
                             log.error(
                                 "Linear refused access. Check the profile grant. Backing off."
                             )
-                            retry_at[path.name] = clock() + exc.retry_delay()
+                            self.refused[key] = monotonic() + exc.retry_delay()
                         except ProtocolError as exc:
+                            self.listening.invalidate(key)
                             log.warning("Linear instruction read failed. Retrying.")
                             if exc.retry_after:
-                                delay = max(delay, exc.retry_delay())
+                                self.refused[key] = monotonic() + exc.retry_delay()
                                 break
                         except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                            self.listening.invalidate(key)
                             log.error(
                                 "Check the Linear issue receipt and profile storage."
                             )
                 except Exception:
+                    self.listening.invalidate()
                     log.error("Unable to admit Linear instructions. Retrying.")
-                await asyncio.sleep(delay)
+                self.wake.clear()
+                if regular:
+                    next_round = started + max(5, api.requests - before)
+                if (delay := api.budget.until - monotonic()) > 0:
+                    await asyncio.sleep(delay)
+                if not self.pending and next_round > monotonic():
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(next_round - monotonic()):
+                            await self.wake.wait()
 
     async def interrupt(self, sid: str, operator: str, stop_id: str) -> bool:
 
@@ -471,6 +585,7 @@ class Steering(BasePlatformAdapter):
         if get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS") != operator:
             raise ProtocolError("Operator grant changed")
         token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+        started = monotonic()
         # Stop and new directions take precedence over delivery bookkeeping.
         try:
             prompts = await api.prompts(
@@ -482,6 +597,7 @@ class Steering(BasePlatformAdapter):
                 actor=operator,
             )
         except SessionClosed:
+            self.listening.invalidate(key)
             with (store.data_dir / key).open("ab") as lock:
                 if not try_lock(lock.fileno()) or saved != store.get(key):
                     return
@@ -493,6 +609,12 @@ class Steering(BasePlatformAdapter):
             log.info("Retired a closed Linear session.")
             return
         replies = outstanding(saved, prompts)
+        if key in self.pending and not (replies and replies[0].stop):
+            # A wake raced this read. Recheck before dispatching stale input.
+            return
+        # An instruction revokes the previous turn immediately. The replacement
+        # gets this same read only after its reservation has been saved.
+        self.listening.record_read(key, started, None if replies else token)
         lost = sid not in self.active and (
             saved.get("running") or saved.get("reserved")
         )
@@ -505,10 +627,15 @@ class Steering(BasePlatformAdapter):
             not replies
             and saved["phase"] != "publishing"
             and not unattended
+            and not saved.get("missed_control")
             and not saved.get("notice")
             and not saved.get("blocked")
             and not lost
-        ) or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+        ):
+            if sid not in self.active and not self.listening.pickup_active(issue):
+                self.idle[key] = (started + (60 if self.webhook else 10), issue)
+            return
+        if get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return
         with (store.data_dir / key).open("ab") as lock:
             if not try_lock(lock.fileno()):
@@ -582,6 +709,20 @@ class Steering(BasePlatformAdapter):
             if replies:
                 # A fresh instruction supersedes an unconfirmed advisory, never a tool receipt.
                 saved.pop("notice", None)
+            if saved.get("missed_control") and not lost and not saved.get("blocked"):
+                if not replies and self.listening.pickup_active(issue):
+                    return
+                saved.pop("missed_control")
+                if not replies:
+                    saved.pop("pickup", None)
+                    await self.notify(
+                        api,
+                        token,
+                        key,
+                        saved,
+                        "Hermes could not check Linear for instructions and blocked a new action. Reply here to review the work and continue.",
+                    )
+                    return
             if reason := saved.pop("blocked", None):
                 await self.notify(
                     api,
@@ -602,7 +743,7 @@ class Steering(BasePlatformAdapter):
                 return
             if saved.get("notice"):
                 receipt = saved["notice"]
-                if not await api.check_activity(
+                delivered = await api.check_activity(
                     token,
                     receipt["id"],
                     session=sid,
@@ -612,7 +753,17 @@ class Steering(BasePlatformAdapter):
                     body=receipt["body"],
                     final=receipt.get("kind") != "elicitation",
                     asking=receipt.get("kind") == "elicitation",
-                ):
+                )
+                if delivered is None:
+                    self.check_grant(token)
+                    await api.publish(
+                        token,
+                        sid,
+                        receipt["kind"],
+                        receipt["body"],
+                        activity_id=receipt["id"],
+                    )
+                elif not delivered:
                     raise ProtocolError("Unconfirmed control notice")
                 del saved["notice"]
                 store.set(key, saved)
@@ -679,6 +830,7 @@ class Steering(BasePlatformAdapter):
                 preserve_interruption(saved)
             context, mode = reserve(saved, replies, bool(lost))
             store.set(key, saved)
+        self.listening.record_read(key, started, token)
         await self.dispatch(saved, operator, context, mode)
 
     async def stop_issue(
@@ -695,6 +847,7 @@ class Steering(BasePlatformAdapter):
         store = self.ctx.state
         guidance = "Send Resume by itself in this session to continue."
         stop_id = replies[0].id
+        saved.pop("missed_control", None)
         saved.update(phase="stopped", stop_id=stop_id, seen=[])
         saved.pop("held", None)
         saved.pop("blocked", None)
@@ -839,14 +992,22 @@ class Steering(BasePlatformAdapter):
         metadata: dict[str, Any] | None = None,
         **kwargs: object,
     ) -> SendResult:
+        if self.webhook and chat_id == "wake" and self.listening.connected():
+            key = "issue:" + digest(content.strip())
+            if (self.ctx.state.data_dir / key).is_file():
+                self.listening.invalidate(key)
+                self.pending[key] = None
+                self.wake.set()
+            # An unrelated issue needs no retry from the provider.
+            return SendResult(success=True)
         return SendResult(success=False, error=PRIVATE, error_kind="forbidden")
 
     async def get_chat_info(self, chat_id: str) -> dict[str, str]:
         return {"name": "Linear session", "type": "dm"}
 
 
-def register(ctx: "PluginContext") -> Event:
-    listening = Event()
+def register(ctx: "PluginContext") -> OperatorControl:
+    listening = OperatorControl()
 
     async def refuse(*args: Any, **kwargs: Any) -> dict[str, str]:
         return {"error": PRIVATE}
