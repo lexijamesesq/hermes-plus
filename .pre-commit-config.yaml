@@ -101,4 +101,4 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
-        files: '^(plugins/|tests/|checks/|Makefile$|\.pre-commit-config\.yaml$|\.github/workflows/ci\.yml$)'
+        always_run: true
