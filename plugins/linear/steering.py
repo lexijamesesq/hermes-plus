@@ -336,7 +336,7 @@ class Steering(BasePlatformAdapter):
         self.wake = asyncio.Event()
         self.pending: dict[str, None] = {}
         self.refused: dict[str, float] = {}
-        self.idle: dict[str, float] = {}
+        self.idle: dict[str, tuple[float, str]] = {}
         self.active: dict[str, Admission] = {}
         self.controls: dict[int, asyncio.Event] = {}
 
@@ -383,9 +383,10 @@ class Steering(BasePlatformAdapter):
         quiet = []
         for path in self.ctx.state.data_dir.glob("issue:*"):
             key = path.name
-            if key not in self.idle:
+            idle = self.idle.get(key)
+            if idle is None or self.listening.pickup_active(idle[1]):
                 active.append(key)
-            elif self.idle[key] <= now:
+            elif idle[0] <= now:
                 quiet.append(key)
         # Spread recovery reads across rounds so dormant issues cannot
         # repeatedly push active turns beyond their freshness window.
@@ -632,7 +633,7 @@ class Steering(BasePlatformAdapter):
             and not lost
         ):
             if sid not in self.active and not self.listening.pickup_active(issue):
-                self.idle[key] = started + (60 if self.webhook else 10)
+                self.idle[key] = (started + (60 if self.webhook else 10), issue)
             return
         if get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return

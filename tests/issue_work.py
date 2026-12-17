@@ -130,12 +130,29 @@ async def exercise(
                     loop.call_soon_threadsafe(changed.set)
                     assert proceed.wait(20)
 
-        task = asyncio.create_task(call("start", start, during_turn=origin_work))
+        returning = case == "issue-origin-wake-return"
+        if returning:
+            assert (await call("start", start)).get("accepted")
+            async with asyncio.timeout(9):
+                while sum("query Read(" in r["query"] for r in records) < 3:
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
+        task = asyncio.create_task(
+            call(
+                "update" if returning else "start",
+                dict(issue="issue", plan=initial, progress="Picking up", revision=1)
+                if returning
+                else start,
+                during_turn=origin_work,
+            )
+        )
         try:
             async with asyncio.timeout(15):
                 await changed.wait()
                 assert changes == ["before"]
-                if case.startswith("issue-origin-wake"):
+                if returning:
+                    await asyncio.sleep(11)
+                elif case.startswith("issue-origin-wake"):
                     if case.endswith("refused"):
                         while sum("query Read(" in r["query"] for r in records) < 3:
                             await asyncio.sleep(0.05)
@@ -179,9 +196,10 @@ async def exercise(
             assert (await task).get("accepted")
             assert changes == (
                 ["before", "after"]
-                if case in ("issue-origin-control", "issue-controls-restored")
+                if returning
+                or case in ("issue-origin-control", "issue-controls-restored")
                 else ["before"]
-            ), "The pickup turn changed the source without operator control"
+            ), f"Unexpected pickup changes for {case}: {changes}"
             if case in ("issue-controls-absent", "issue-controls-delivered"):
                 async with asyncio.timeout(24):
                     while not any("query CheckActivity" in r["query"] for r in records):

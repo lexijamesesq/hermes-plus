@@ -281,6 +281,7 @@ if __name__ == "__main__":
         "issue-resume",
         "issue-origin-stop",
         "issue-origin-wake",
+        "issue-origin-wake-return",
         "issue-origin-wake-refused",
         "issue-controls-403",
         "issue-controls-429",
