@@ -17,8 +17,8 @@ from gateway.platforms.event import MessageEvent
 from gateway.session import build_session_key
 
 from . import PLATFORM, binding, can_connect
-from .client import Linear, ProtocolError, Prompt
-from .notice import deliver, notify
+from .client import AccessDenied, Linear, ProtocolError, Prompt, SessionClosed
+from .notice import deliver, notice_due, notify
 from .state import Cancellation, Record, valid_record
 from .receipts import Receipts, Activity, Evidence
 
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_state import PluginState
 
 log = logging.getLogger(__name__)
+MAX_RECOVERY_WAIT = 300
 # Hermes wraps failures to parse the existing state during set() in RuntimeError.
 STATE_ERRORS = (OSError, ValueError, RuntimeError)
 
@@ -102,7 +103,7 @@ class Sessions(BasePlatformAdapter):
                 log.warning(
                     "Linear session read or write failed. Check the binding and reconcile pending writes."
                 )
-                delay = exc.retry_delay()
+                delay = 60 if isinstance(exc, AccessDenied) else exc.retry_delay()
             except Exception:
                 log.error(
                     "Linear session polling paused. Check the local state before restarting."
@@ -120,18 +121,26 @@ class Sessions(BasePlatformAdapter):
                     return
                 if self.store.get("notice_sent") is True:
                     return
-                await asyncio.sleep(max(delay, 30))
+                # Readback records govern provider calls independently of local checks.
+                delay = 30
+                if valid_record(run) and run["deadline"] > time.time():
+                    delay = min(delay, max(0, run["deadline"] - time.time()))
+                await asyncio.sleep(delay)
                 continue
             pending = run or self.store.get("request")
             if valid_record(pending):
                 delay = min(delay, max(0, pending["deadline"] - time.time()))
             await asyncio.sleep(delay)
 
-    async def hold(self, run: Mapping[str, object], *, stopped: bool = False) -> None:
+    async def hold(
+        self, run: Mapping[str, object], *, stopped: bool = False, refused: bool = False
+    ) -> None:
         """Withdraw confirmation authority before cancelling a local turn."""
         self.cancellation.revoked.set()
         # Never persist a quiet Stop until the gateway has accepted the request.
-        self.cancellation.pending = dict(run, phase="needs_review")
+        self.cancellation.pending = dict(
+            run, phase="refused" if refused else "needs_review"
+        )
         try:
             self.store.set("run", self.cancellation.pending)
         except STATE_ERRORS:
@@ -237,11 +246,21 @@ class Sessions(BasePlatformAdapter):
             except BlockingIOError:
                 return
             guard = self.cancellation
+            if guard.warned and guard.pending is None:
+                try:
+                    self.store.set("notice_sent", True)
+                    guard.warned = False
+                except STATE_ERRORS:
+                    log.error(
+                        "Unable to persist recovery delivery. Retrying the receipt."
+                    )
+                return
             if guard.pending is not None:
                 try:
                     self.store.set("run", guard.pending)
                     if guard.warned:
                         self.store.set("notice_sent", True)
+                        guard.warned = False
                     elif time.monotonic() < guard.retry_at:
                         self.store.set(
                             "notice_after",
@@ -273,21 +292,91 @@ class Sessions(BasePlatformAdapter):
                     if await self.resolve_or_wait(run):
                         return
                 if self._admitted is not None:
-                    await self.hold(run)
-                await notify(self.store, self.recovery_target, phase)
+                    if phase == "finishing":
+                        # Retain evidence for read-only settlement if delivery fails.
+                        self.cancellation.revoked.set()
+                        await self.interrupt_turn()
+                    else:
+                        await self.hold(run)
+                await notify(self.store, self.recovery_target, phase, guard)
                 return
-            await self.advance()
-            held = self.store.get("run")
-            if isinstance(held, dict) and held.get("phase") == "needs_review":
-                await notify(
-                    self.store,
-                    self.recovery_target,
-                    "needs_review",
+            try:
+                await self.advance()
+            except SessionClosed:
+                await self.hold(run, stopped=True)
+                return
+            except ProtocolError as error:
+                # A failed mutation may already have consumed the request.
+                pending = (
+                    run
+                    if isinstance(error, AccessDenied) and run
+                    else self.store.get("run") or self.store.get("request")
                 )
+                # Withdrawal must take priority over writing a retry timestamp.
+                if not (
+                    isinstance(error, AccessDenied)
+                    and valid_record(pending)
+                    and await self.access_lost(pending)
+                ):
+                    if (
+                        error.retry_after
+                        and valid_record(pending)
+                        and pending.get("phase") != "opening"
+                    ):
+                        try:
+                            self.defer_provider(pending, error.retry_delay())
+                        except STATE_ERRORS:
+                            await self.hold(pending)
+                            return
+                    raise
+            held = self.store.get("run")
+            if isinstance(held, dict) and held.get("phase") in (
+                "needs_review",
+                "refused",
+            ):
+                await notify(self.store, self.recovery_target, held["phase"], guard)
+
+    def defer_provider(self, pending: Record, wait: int) -> None:
+        phase = pending.get("phase")
+        if phase in ("planning", "asking", "completing", "finishing"):
+            self.store.set(
+                "readback",
+                {
+                    "phase": phase,
+                    "next": time.time() + wait,
+                    "count": 3 if wait > MAX_RECOVERY_WAIT else 0,
+                },
+            )
+        else:
+            self.store.set("provider_after", time.time() + wait)
+
+    def provider_delayed(self) -> bool:
+        after = self.store.get("provider_after")
+        return isinstance(after, (float, int)) and time.time() < after
+
+    async def access_lost(self, pending: Record) -> bool:
+        """Allow credentials to return while idle. Interrupt active work immediately."""
+        self._verified_digest = None
+        if pending.get("phase") != "working":
+            now = time.time()
+            first = self.store.get("access_lost")
+            if first is None:
+                try:
+                    self.store.set("access_lost", now)
+                except STATE_ERRORS:
+                    await self.hold(pending)
+                    return True
+                return False
+            if isinstance(first, (int, float)) and 0 <= now - first < 120:
+                return False
+        await self.hold(pending, refused=True)
+        return True
 
     async def resolve_or_wait(self, run: Record) -> bool:
-        """Read up to three times across restarts before escalating an uncertain write."""
+        """After three reads, recheck a final result only when another notice is due."""
         now = time.time()
+        if not await self.still_valid(run):
+            return False
         phase = run["phase"]
         previous = self.store.get("readback")
         count = 0
@@ -295,19 +384,30 @@ class Sessions(BasePlatformAdapter):
             retries, next_check = previous.get("count"), previous.get("next")
             if (
                 type(retries) is not int
-                or not 0 <= retries < 3
+                or not 0 <= retries <= 3
                 or not isinstance(next_check, (int, float))
             ):
                 return False
             count = retries
-            if now < next_check and now < run["deadline"]:
+            if count == 3:
+                if (
+                    phase != "finishing"
+                    or not notice_due(self.store, self.cancellation, retry_only=True)
+                    or now < next_check
+                ):
+                    return False
+            if now < next_check:
                 return True
-        if now >= run["deadline"]:
-            return False
+        if self.provider_delayed():
+            return True
         delay = 60
         try:
             if await self.reconcile_write(run):
                 return True
+        except SessionClosed:
+            # Withdrawal does not prove what happened to an earlier publication.
+            await self.hold(run)
+            return False
         except ProtocolError as error:
             delay = error.retry_delay()
         # A verified plan can lead to a new, independently uncertain publication.
@@ -321,11 +421,17 @@ class Sessions(BasePlatformAdapter):
                 return False
             count = 0
         else:
-            count += 1
-        self.store.set(
-            "readback",
-            {"phase": next_phase, "count": count, "next": time.time() + delay},
-        )
+            count = min(count + 1, 3)
+        if delay > MAX_RECOVERY_WAIT:
+            count = 3
+        try:
+            self.store.set(
+                "readback",
+                {"phase": next_phase, "count": count, "next": time.time() + delay},
+            )
+        except STATE_ERRORS:
+            await self.hold(current if valid_record(current) else run)
+            return False
         return count < 3
 
     async def reconcile_write(self, run: Record) -> bool:
@@ -430,12 +536,11 @@ class Sessions(BasePlatformAdapter):
             self._verified_digest = None
         token = get_scoped_secret("LINEAR_AGENT_TOKEN")
         if not isinstance(token, str) or not token.strip():
-            self._verified_digest = None
-            if pending.get("phase") == "working":
-                await self.hold(pending)
-                log.warning(
-                    "Linear credential lost during work. Reconcile before restarting."
-                )
+            await self.access_lost(pending)
+            return
+        if self.provider_delayed():
+            if self.store.get("access_lost") is not None:
+                await self.access_lost(pending)
             return
         async with aiohttp.ClientSession() as http:
             api = Linear(http)
@@ -447,6 +552,8 @@ class Sessions(BasePlatformAdapter):
                     verified = await api.verify(
                         token, cfg["workspace"], cfg["app"], cfg["issue"]
                     )
+                except AccessDenied:
+                    raise
                 except ProtocolError:
                     if self._admitted is not None:
                         await self.hold(pending)
@@ -466,6 +573,17 @@ class Sessions(BasePlatformAdapter):
                 await self.read_conversation(
                     api, token, pending, repairing=repair is not None
                 )
+
+            if self.store.get("access_lost") is not None:
+                current = self.store.get("run")
+                if valid_record(current) and current.get("phase") in (
+                    "waiting",
+                    "working",
+                ):
+                    try:
+                        self.store.set("access_lost", None)
+                    except STATE_ERRORS:
+                        await self.hold(current)
 
     async def start_conversation(
         self, api: Linear, token: str, request: Record

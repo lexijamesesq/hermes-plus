@@ -130,6 +130,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
+            if case.startswith("limited-create"):
+                return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
                 "interrupted",
                 "notice-retry",
@@ -150,6 +152,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
+            if case.startswith("limited-plan"):
+                return web.Response(status=429, headers={"Retry-After": "999999"})
             status = body["variables"]["input"]["plan"][0]["status"]
             if (case == "lost-plan" and status == "inProgress") or (
                 case.startswith("lost-completion") and status == "completed"
@@ -169,6 +173,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if (
                 case.startswith("lost-result") or case == "lost-completion-chain"
             ) and "Sample verified." in json.dumps(body):
+                if case == "lost-result-backoff":
+                    return web.Response(status=429, headers={"Retry-After": "300"})
                 return web.json_response({"errors": [{"message": "unknown outcome"}]})
             data = {"agentActivityCreate": {"success": True}}
         elif "query Readback" in query:
@@ -179,14 +185,25 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-result-throttled":
                     return web.Response(status=429, headers={"Retry-After": "120"})
                 return web.json_response({"errors": [{"message": "read unavailable"}]})
+            if (
+                case.startswith("lost-result-outage")
+                and sum("query Readback" in r["query"] for r in records) <= 3
+            ):
+                return web.Response(status=503)
+            if case == "lost-result-limited":
+                return web.Response(status=429, headers={"Retry-After": "3600"})
             question = body["variables"]["kind"] == "elicitation"
             data = {
                 "agentSession": {
                     "id": "chat",
                     "issue": {"id": "issue"},
                     "appUser": owner,
-                    "dismissedAt": None,
-                    "archivedAt": None,
+                    "dismissedAt": "2026-01-01T00:00:00Z"
+                    if case == "lost-result-closed"
+                    else None,
+                    "archivedAt": "2026-01-01T00:00:00Z"
+                    if case == "lost-result-archived"
+                    else None,
                     "activities": {
                         "nodes": [
                             {
@@ -197,7 +214,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                                 else None,
                                 "user": {
                                     "id": "other"
-                                    if case == "lost-result-foreign"
+                                    if case
+                                    in {"lost-result-foreign", "lost-result-archived"}
                                     else "app"
                                 },
                                 "content": {
@@ -235,12 +253,32 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-completion-stop":
                     prompts.insert(0, prompt("stop", True))
         else:
+            if case == "gateway-storage-refusal" and len(prompts) > 1:
+                return web.Response(status=403, headers={"Retry-After": "180"})
+            if case == "limited-access":
+                return web.Response(status=403, headers={"Retry-After": "3600"})
+            if case == "access-denied":
+                return web.Response(status=401, headers={"Retry-After": "3600"})
+            if (
+                case == "access-renewed"
+                and request.headers.get("Authorization") == "Bearer synthetic"
+            ):
+                return web.Response(status=401)
+            if (
+                case == "access-transient"
+                and sum("query Read(" in r["query"] for r in records) == 1
+            ):
+                return web.Response(status=503)
             data = {
                 "agentSession": {
                     "id": "chat",
                     "appUser": owner,
                     "issue": {"id": "issue"},
-                    "dismissedAt": None,
+                    "dismissedAt": "2026-01-01T00:00:00Z"
+                    if case == "access-dismissed"
+                    else False
+                    if case == "access-malformed"
+                    else None,
                     "archivedAt": None,
                     "activities": {
                         "nodes": prompts,
@@ -307,7 +345,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         return subprocess.CompletedProcess(
                             command, 1, '{"success":true}', ""
                         )
-                skipped = case == "notice-retry" and len(notices) == 1
+                skipped = (
+                    case == "notice-retry" or case.startswith("lost-result-outage")
+                ) and len(notices) == 1
                 return subprocess.CompletedProcess(
                     command, 0, json.dumps({"success": True, "skipped": skipped}), ""
                 )
@@ -378,6 +418,79 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await make().poll()
                 assert not records
                 await adapter.disconnect()
+                return
+            if case.startswith("limited-"):
+                import time
+
+                base = time.time()
+                limit = {
+                    "limited-create": 60,
+                    "limited-create-storage": 60,
+                    "limited-plan": 60,
+                    "limited-plan-storage": 60,
+                    "limited-access": 155,
+                }[case]
+                real_sleep = asyncio.sleep
+                elapsed = 0.0
+
+                faults = []
+                if case.endswith("-storage"):
+                    persist = adapter.store.set
+
+                    def outage_after_create(name: str, value: object) -> None:
+                        operation = (
+                            "agentSessionUpdate"
+                            if case == "limited-plan-storage"
+                            else "agentSessionCreateOnIssue"
+                        )
+                        if elapsed <= 30 and any(
+                            operation in row["query"] for row in records
+                        ):
+                            faults.append(name)
+                            raise OSError("PRIVATE_DISK")
+                        persist(name, value)
+
+                    patches.enter_context(
+                        patch.object(
+                            adapter.store, "set", side_effect=outage_after_create
+                        )
+                    )
+
+                async def advance_clock(delay: float) -> None:
+                    nonlocal elapsed
+                    if asyncio.current_task() is adapter.listener:
+                        elapsed += delay
+                        assert elapsed <= limit, "Linear blocked the independent notice"
+                        await real_sleep(0)
+                    else:
+                        await real_sleep(delay)
+
+                with (
+                    patch("time.time", side_effect=lambda: base + elapsed),
+                    patch("asyncio.sleep", advance_clock),
+                ):
+                    assert await adapter.connect()
+                    assert adapter.listener is not None
+                    await asyncio.wait_for(adapter.listener, timeout=5)
+                await adapter.disconnect()
+                assert len(notices) == 1 and not adapter.has_fatal_error
+                if case.endswith("-storage"):
+                    assert faults
+                    await make().poll()
+                    assert len(notices) == 1
+                assert (
+                    len(records)
+                    == {
+                        "limited-create": 2,
+                        "limited-create-storage": 2,
+                        "limited-plan": 3,
+                        "limited-plan-storage": 3,
+                        "limited-access": 5,
+                    }[case]
+                ), "Retried Linear while throttled"
+                assert (
+                    sum("agentSessionCreateOnIssue" in r["query"] for r in records) == 1
+                )
                 return
             if case == "start-loop":
                 assert await adapter.connect()
@@ -559,6 +672,69 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 )
                 await adapter.disconnect()
                 return
+            if case in {"access-storage", "access-clear-storage"}:
+                del os.environ["LINEAR_AGENT_TOKEN"]
+                if case == "access-clear-storage":
+                    await adapter.poll()
+                    os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
+                with patch.object(
+                    adapter.store, "set", side_effect=OSError("PRIVATE_DISK")
+                ) as failed:
+                    await adapter.poll()
+                    assert failed.called
+                await adapter.poll()
+                await adapter.disconnect()
+                await make().poll()
+                assert not delivered and len(notices) == 1 and "storage" in notices[0]
+                return
+            if case.startswith("access-"):
+                import time
+
+                base = time.time()
+                if case == "access-missing":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                for offset in (0, 70, 140):
+                    if offset and case == "access-renewed":
+                        os.environ["LINEAR_AGENT_TOKEN"] = "restored"
+                    with patch("time.time", return_value=base + offset):
+                        try:
+                            await adapter.poll()
+                        except Exception as error:
+                            assert type(error).__name__ in {
+                                "ProtocolError",
+                                "AccessDenied",
+                                "SessionClosed",
+                            }
+                    if offset == 0:
+                        assert not notices
+                    await adapter.disconnect()
+                    adapter = make()
+                assert not delivered
+                if case in {"access-denied", "access-missing"}:
+                    assert len(notices) == 1 and "access" in notices[0]
+                    if case == "access-denied":
+                        assert sum("query Read(" in r["query"] for r in records) == 1
+                    await adapter.poll()
+                    assert len(notices) == 1
+                    return
+                if case == "access-malformed":
+                    assert (
+                        adapter.store.get("run")["phase"] == "waiting" and not delivered
+                    )
+                    return
+                if case == "access-dismissed":
+                    assert adapter.store.get("run")["phase"] == "stopped"
+                    assert not notices
+                    return
+                assert not notices
+                prompts.append(prompt("answer"))
+                await adapter.poll()
+                async with asyncio.timeout(3):
+                    while not delivered:
+                        await asyncio.sleep(0.01)
+                assert len(delivered) == 1
+                await adapter.disconnect()
+                return
             if case == "waiting-restore":
                 await adapter.poll()
                 os.environ["LINEAR_AGENT_TOKEN"] = "unavailable"
@@ -636,7 +812,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         message_id="answer",
                     )
                     await adapter.poll()
-                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert adapter.store.get("run")["phase"] == (
+                        "refused"
+                        if case == "gateway-storage-refusal"
+                        else "needs_review"
+                    )
                     await make().poll()
                 else:
                     with patch(
@@ -813,6 +993,65 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 else:
                     raise AssertionError("Expected an ambiguous response")
+                if case == "lost-result-backoff":
+                    import time
+
+                    base = time.time()
+                    await adapter.disconnect()
+                    count = len(records)
+                    for offset in (0, 70, 140, 310):
+                        with patch("time.time", return_value=base + offset):
+                            await make().poll()
+                        if offset < 300:
+                            assert len(records) == count and not notices
+                    assert make().store.get("run")["phase"] == "done"
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    return
+                if case.startswith("lost-result-outage"):
+                    import time
+
+                    base = time.time()
+                    monotonic = time.monotonic
+                    faults = []
+                    if case.endswith("storage"):
+                        persist = adapter.store.set
+
+                        def unavailable_timer(key: str, value: object) -> None:
+                            if key == "notice_after" and not faults:
+                                faults.append(key)
+                                raise OSError("PRIVATE_DISK")
+                            persist(key, value)
+
+                        patches.enter_context(
+                            patch.object(
+                                adapter.store, "set", side_effect=unavailable_timer
+                            )
+                        )
+                    for offset in (0, 70, 140, 210, 450):
+                        if case.endswith("restart"):
+                            await adapter.disconnect()
+                            adapter = make()
+                        with (
+                            patch("time.time", return_value=base + offset),
+                            patch(
+                                "time.monotonic",
+                                side_effect=lambda offset=offset: monotonic() + offset,
+                            ),
+                        ):
+                            await adapter.poll()
+                        if case.endswith("storage") and offset >= 140:
+                            assert faults
+                        assert len(notices) == int(offset >= 140)
+                        if offset == 210:
+                            assert (
+                                sum("query Readback" in r["query"] for r in records)
+                                == 3
+                            )
+                    assert adapter.store.get("run")["phase"] == "done"
+                    assert json.dumps(records).count("Sample verified.") == 1
+                    assert len(delivered) == 1
+                    await adapter.disconnect()
+                    return
                 if case.startswith("lost-result-hold-"):
                     import time
 
@@ -865,6 +1104,21 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 fresh = make()
                 await fresh.poll()
                 await fresh.poll()
+                if case in {
+                    "lost-result-closed",
+                    "lost-result-archived",
+                    "lost-result-limited",
+                }:
+                    assert (
+                        len(delivered) == 1
+                        and json.dumps(records).count("Sample verified.") == 1
+                    )
+                    assert sum("query Readback" in r["query"] for r in records) == 1
+                    if case == "lost-result-closed":
+                        assert fresh.store.get("run")["phase"] == "done" and not notices
+                    else:
+                        assert len(notices) == 1
+                    return
                 if case == "lost-completion-chain":
                     import time
 
@@ -1044,6 +1298,26 @@ if __name__ == "__main__":
         "lost-completion-stop",
         "lost-completion-stale",
         "lost-result",
+        "access-denied",
+        "access-missing",
+        "access-malformed",
+        "access-dismissed",
+        "access-renewed",
+        "access-transient",
+        "limited-create",
+        "limited-create-storage",
+        "limited-plan",
+        "limited-plan-storage",
+        "limited-access",
+        "lost-result-backoff",
+        "access-storage",
+        "access-clear-storage",
+        "lost-result-closed",
+        "lost-result-archived",
+        "lost-result-limited",
+        "lost-result-outage",
+        "lost-result-outage-restart",
+        "lost-result-outage-storage",
         "lost-result-hold-expired",
         "lost-result-hold-drift",
         "lost-result-transient",
@@ -1057,6 +1331,7 @@ if __name__ == "__main__":
         "gateway-storage",
         "gateway-storage-read",
         "gateway-storage-final",
+        "gateway-storage-refusal",
         "gateway-edit",
         "gateway-expiry",
         "start-loop",
