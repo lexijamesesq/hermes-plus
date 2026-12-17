@@ -203,7 +203,6 @@ async def submit(
     listening: "OperatorControl",
 ) -> str:
     from agent.secret_scope import serves_routed_profile
-    from gateway.platforms._shared import get_scoped_secret
 
     if serves_routed_profile():
         return reject("Use a dedicated profile")
@@ -285,9 +284,9 @@ async def submit(
         checklist = digest([content for content, _ in change.steps])
         if change.final and saved.get("checklist") != checklist:
             return reject("Revise the checklist in a progress update before completing")
-        token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+        token = text(await listening.credentials.token())
         async with aiohttp.ClientSession() as http:
-            api = Linear(http, listening.budget)
+            api = Linear(http, listening.budget, listening.credentials.reject)
             listening.invalidate(key)
             if not await api.verify(token, workspace, app, change.issue):
                 return reject("Linear account or issue unavailable")
@@ -296,7 +295,7 @@ async def submit(
                 saved["phase"] = state
                 store.set(key, saved)
 
-            if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+            if not active() or listening.credentials.current != token:
                 return reject("Credential changed during verification")
             if not mark:
                 saved["pickup"] = GATEWAY_RUN
@@ -312,7 +311,7 @@ async def submit(
 
             async def allow_write() -> bool:
                 nonlocal started
-                if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+                if not active() or listening.credentials.current != token:
                     return False
                 started = monotonic()
                 replies = await api.prompts(
@@ -327,9 +326,7 @@ async def submit(
                 if replies:
                     checkpoint("stopped" if any(p.stop for p in replies) else "input")
                     return False
-                return active() and bool(
-                    get_scoped_secret("LINEAR_AGENT_TOKEN") == token
-                )
+                return active() and bool(listening.credentials.current == token)
 
             if phase == "publishing":
                 if not await api.check_activity(

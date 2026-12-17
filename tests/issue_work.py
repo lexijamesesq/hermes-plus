@@ -102,6 +102,20 @@ async def exercise(
     assert not (await call("start", start, ended=True)).get("accepted")
     assert not (await call("start", start, stopped=True)).get("accepted")
     assert not records
+    if case.startswith("issue-provider"):
+        assert not (await call("start", start)).get("accepted")
+        if case == "issue-provider-missing":
+            assert not records
+        elif case == "issue-provider-write":
+            assert len(writes()) == 1
+            assert not (await call("start", start)).get("accepted")
+            assert len(writes()) == 1
+        else:
+            assert len(records) == 1 and not writes()
+            assert (await call("start", start)).get("accepted")
+            assert "query Verify" in records[1]["query"]
+            assert len(writes()) == 3
+        return
     if case.startswith(("issue-origin-", "issue-controls-")):
         listener = platform_registry.create_adapter(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)

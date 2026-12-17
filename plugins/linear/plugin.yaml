@@ -3,10 +3,14 @@ label: Linear sessions
 kind: platform
 version: "0.1.0"
 description: Publish agent-led issue work from an authorized Hermes turn.
-requires_env:
-  - name: LINEAR_AGENT_TOKEN
-    description: Short-lived Linear agent access token
-    password: true
+config_schema:
+  workspace: {type: string, required: true}
+  app: {type: string, required: true}
+  operator: {type: string, required: true}
+  origins: {type: dict, required: true}
+  verification_tools: {type: list}
+  webhook_wake: {type: boolean}
+  credential_provider: {type: string}
 provides_tools:
   - linear_session_start
   - linear_session_ask

@@ -47,6 +47,31 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             },
         }
     }
+    if case.startswith("issue-provider") or case == "issue-origin-control":
+        config["plugins"]["entries"]["linear"]["settings"]["credential_provider"] = (
+            "sample"
+        )
+        if case != "issue-provider-missing":
+            del os.environ["LINEAR_AGENT_TOKEN"]
+            sys.path.insert(0, str(home))
+            dist = home / "sample-1.dist-info"
+            dist.mkdir()
+            (dist / "entry_points.txt").write_text(
+                "[hermes_plus.linear_credentials]\nsample = sample:token\n"
+            )
+            (home / "sample.py").write_text("""
+import asyncio
+current = "first"
+def token(rejected=None):
+    global current
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        if rejected == current:
+            current = "replacement"
+        return current
+    raise AssertionError("Provider would block the gateway")
+""")
     if case == "issue-no-grants":
         del config["plugins"]["entries"]["linear"]["settings"]["origins"]
     (home / "config.yaml").write_text(json.dumps(config))
@@ -61,6 +86,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
         body = await request.json()
         records.append(body)
         query = body["query"]
+        if case in ("issue-provider", "issue-provider-write"):
+            auth = request.headers["Authorization"]
+            if auth == "Bearer first":
+                if case == "issue-provider" or "mutation Start" in query:
+                    return web.Response(status=401)
+            else:
+                assert auth == "Bearer replacement"
         owner: dict[str, Any] = {
             "id": "app",
             "organization": {"id": "workspace"},
@@ -278,6 +310,9 @@ if __name__ == "__main__":
     import sys
 
     cases = (
+        "issue-provider",
+        "issue-provider-write",
+        "issue-provider-missing",
         "issue-work",
         "issue-direction",
         "issue-resume",

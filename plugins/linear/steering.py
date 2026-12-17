@@ -19,7 +19,8 @@ from gateway.platforms._shared import get_scoped_secret
 from gateway.platforms.base import BasePlatformAdapter, SendResult, ExecApprovalPrompt
 from gateway.platforms.event import MessageEvent
 
-from . import PLATFORM, can_connect
+from . import PLATFORM
+from .credentials import Credentials
 from .client import (
     OUTCOMES,
     RETRY,
@@ -109,7 +110,8 @@ class ControlBlocked(Exception):
 class OperatorControl:
     """Only a live listener with a recent, verified read can admit new effects."""
 
-    def __init__(self) -> None:
+    def __init__(self, provider: object) -> None:
+        self.credentials = Credentials(provider)
         self.listener: asyncio.Task[None] | None = None
         self.budget = RateLimit()
         self._lock = Lock()
@@ -148,7 +150,7 @@ class OperatorControl:
             and last[0] >= self.budget.until
             and monotonic() - last[0] < 10
             and operator == get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS")
-            and last[1] == digest(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+            and last[1] == digest(self.credentials.current)
         )
 
 
@@ -342,7 +344,7 @@ class Steering(BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if (
-            not can_connect()
+            not self.listening.credentials.available()
             or not self.ctx.get_config("operator")
             or get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS")
             != self.ctx.get_config("operator")
@@ -394,7 +396,7 @@ class Steering(BasePlatformAdapter):
 
     async def listen(self) -> None:
         async with aiohttp.ClientSession() as http:
-            api = Linear(http, self.listening.budget)
+            api = Linear(http, self.listening.budget, self.listening.credentials.reject)
             next_round = 0.0
             while True:
                 started = monotonic()
@@ -463,7 +465,7 @@ class Steering(BasePlatformAdapter):
         return request.accepted and self.active.get(sid) is not mark
 
     def check_grant(self, token: str) -> None:
-        if get_scoped_secret("LINEAR_AGENT_TOKEN") != token or get_scoped_secret(
+        if self.listening.credentials.current != token or get_scoped_secret(
             "LINEARSESSIONS_ALLOWED_USERS"
         ) != self.ctx.get_config("operator"):
             raise ProtocolError("Linear grant changed")
@@ -584,7 +586,7 @@ class Steering(BasePlatformAdapter):
         sid = saved["session"]
         if get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS") != operator:
             raise ProtocolError("Operator grant changed")
-        token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+        token = text(await self.listening.credentials.token())
         started = monotonic()
         # Stop and new directions take precedence over delivery bookkeeping.
         try:
@@ -639,7 +641,7 @@ class Steering(BasePlatformAdapter):
             if sid not in self.active and not self.listening.pickup_active(issue):
                 self.idle[key] = (started + (60 if self.webhook else 10), issue)
             return
-        if get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+        if self.listening.credentials.current != token:
             return
         with (store.data_dir / key).open("ab") as lock:
             if not try_lock(lock.fileno()):
@@ -806,7 +808,7 @@ class Steering(BasePlatformAdapter):
                 )
                 if (
                     outstanding(saved, latest) != replies
-                    or get_scoped_secret("LINEAR_AGENT_TOKEN") != token
+                    or self.listening.credentials.current != token
                 ):
                     return
             if saved["phase"] == "stopped":
@@ -1015,7 +1017,7 @@ class Steering(BasePlatformAdapter):
 
 
 def register(ctx: "PluginContext") -> OperatorControl:
-    listening = OperatorControl()
+    listening = OperatorControl(ctx.get_config("credential_provider"))
 
     async def refuse(*args: Any, **kwargs: Any) -> dict[str, str]:
         return {"error": PRIVATE}
@@ -1027,7 +1029,7 @@ def register(ctx: "PluginContext") -> OperatorControl:
         check_fn=lambda: True,
         allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
         allowlist_suppresses_pairing=True,
-        is_connected=lambda config: can_connect(),
+        is_connected=lambda config: listening.credentials.available(),
         validate_target_ref_fn=lambda chat_id: PRIVATE,
         standalone_sender_fn=refuse,
     )
