@@ -246,6 +246,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-completion-stop":
                     prompts.insert(0, prompt("stop", True))
         else:
+            if case == "gateway-storage-refusal" and len(prompts) > 1:
+                return web.Response(status=403, headers={"Retry-After": "180"})
             if case == "limited-access":
                 return web.Response(status=403, headers={"Retry-After": "3600"})
             if case == "access-denied":
@@ -755,7 +757,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         message_id="answer",
                     )
                     await adapter.poll()
-                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert adapter.store.get("run")["phase"] == (
+                        "refused"
+                        if case == "gateway-storage-refusal"
+                        else "needs_review"
+                    )
                     await make().poll()
                 else:
                     with patch(
@@ -1223,6 +1229,7 @@ if __name__ == "__main__":
         "gateway-storage",
         "gateway-storage-read",
         "gateway-storage-final",
+        "gateway-storage-refusal",
         "gateway-edit",
         "gateway-expiry",
         "start-loop",
