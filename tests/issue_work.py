@@ -135,7 +135,26 @@ async def exercise(
             async with asyncio.timeout(15):
                 await changed.wait()
                 assert changes == ["before"]
-                if case == "issue-controls-disconnect":
+                if case.startswith("issue-origin-wake"):
+                    if case.endswith("refused"):
+                        while sum("query Read(" in r["query"] for r in records) < 3:
+                            await asyncio.sleep(0.05)
+                        await asyncio.sleep(0.2)
+                    stop = prompt("stop")
+                    stop["signal"] = "stop"
+                    prompts.insert(0, stop)
+                    before = len(records)
+                    assert not (await listener.send("chat", "issue")).success
+                    assert (await listener.send("wake", "issue")).success
+                    if case.endswith("refused"):
+                        await asyncio.sleep(1)
+                        assert len(records) == before, "A wake bypassed refusal backoff"
+                    else:
+                        async with asyncio.timeout(2):
+                            while len(writes()) == 3:
+                                await asyncio.sleep(0.05)
+                        assert "Resume" in writes()[3]["content"]["body"]
+                elif case == "issue-controls-disconnect":
                     await listener.disconnect()
                 elif case.startswith("issue-controls-"):
                     while sum("query Read(" in r["query"] for r in records) < 3:

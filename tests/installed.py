@@ -39,6 +39,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         "workspace": "workspace",
                         "app": "app",
                         "operator": "operator",
+                        "webhook_wake": case.startswith("issue-origin-wake"),
                         "verification_tools": ["read_fixture", "read_queue"],
                         "origins": {"slack": ["owner"]},
                     }
@@ -204,7 +205,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     return web.Response(status=503)
                 else:
                     return web.Response(status=int(case.split("-")[-1]))
-            if case == "issue-refused" and listening:
+            if case in ("issue-refused", "issue-origin-wake-refused") and listening:
                 return web.Response(status=403)
             if (
                 case == "issue-read-outage"
@@ -279,6 +280,8 @@ if __name__ == "__main__":
         "issue-direction",
         "issue-resume",
         "issue-origin-stop",
+        "issue-origin-wake",
+        "issue-origin-wake-refused",
         "issue-controls-403",
         "issue-controls-429",
         "issue-controls-503",

@@ -83,6 +83,35 @@ Keep the profile private. It stores public updates and operator input locally
 while the issue is active. Completion drops that working history from plugin
 state. Hermes retains its own conversation history.
 
+### Optional webhook delivery
+
+For faster steering, set `webhook_wake: true` in the Linear plugin settings
+and connect a [Hermes webhook route](https://hermesagent.com/docs/user-guide/messaging/webhooks)
+to the same profile. Configure these fields on the route in addition to
+the signing secret supplied by the deployment.
+
+```yaml
+signature: linear
+events: [AgentSessionEvent]
+deliver_only: true
+deliver: linearsessions
+deliver_extra:
+  chat_id: wake
+prompt: "{agentSession.issue.id}"
+```
+
+The route sends an issue ID to the listener without starting a model turn.
+It suspends new changes for that issue until the listener checks Linear.
+Only the verified session can supply instructions. A wake cannot override
+provider backoff. The listener still checks for missed messages because
+a duplicate delivery can be acknowledged even after the first attempt failed.
+
+This route has only been tested on loopback with synthetic events. Verify
+the event shape and signature with the installed app before enabling it.
+[Linear webhooks](https://linear.app/developers/webhooks) require public
+HTTPS. Expose only the configured route. Protect the full request body at
+every hop and keep it out of logs. Leave the option off without a receiver.
+
 ### When Linear cannot be reached
 
 Keep the listener running. Before a tool can change another system, the
@@ -92,10 +121,13 @@ or pending instruction blocks new changes. A tool that already started
 can still finish. Only explicitly configured verification tools may read
 through a gap in connectivity.
 
-The listener aims to check active work every five seconds and idle issues
-no more often than every ten seconds. For larger batches it allows one
-second per request, including time spent waiting for Linear. Eight active
-issues with one page each normally take about eight seconds per round.
+The listener aims to check active work every five seconds. Each round
+includes up to two due idle issues. These become eligible after ten seconds
+without webhooks or one minute with them. A larger backlog takes longer.
+For larger batches the listener allows one second per request, including
+time spent waiting for Linear. In offline tests eight open issues with one
+page each and 900 ms reads could continue. Slower reads or more open
+issues, including dormant ones, sometimes blocked healthy work.
 Long histories, slow responses and provider limits can delay checks. If the control check
 expires, work waits for a fresh read. A refused read backs off for that
 issue. Rate limits apply across the app user's requests in this gateway.
