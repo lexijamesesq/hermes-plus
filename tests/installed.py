@@ -772,9 +772,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
                 with patch.object(
                     adapter.store, "set", side_effect=OSError("PRIVATE_DISK")
-                ) as failed:
+                ) as failed_write:
                     await adapter.poll()
-                    assert failed.called
+                    assert failed_write.called
                 await adapter.poll()
                 await adapter.disconnect()
                 await make().poll()
@@ -1173,7 +1173,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 import sqlite3
                 from contextlib import closing
 
-                failed = []
+                failed: list[str] = []
                 save = adapter.store.set
 
                 def fail_done(key: str, value: object) -> None:
