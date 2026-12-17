@@ -6,15 +6,16 @@ Pick the plugins you need and keep your own credentials, roles and deployment.
 
 ## Linear sessions
 
-**Experimental. No supported release yet.** Use the offline demo before
-considering any live integration. The [Linear pilot](plugins/linear/README.md)
-can ask one question on a configured issue, route the authorized answer into
-a private Hermes turn and publish a preapproved result. Ordinary model output
-stays local. The result records the agent’s own confirmation.
+**Experimental. No supported release yet.** An authorized Hermes agent
+can open a session on an existing Linear issue, name the work, publish a
+finding, revise its checklist and finish with evidence. The agent chooses
+which updates to share. Ordinary model output stays local.
 
-Human delegation, unattended token renewal and continuity across messaging
-platforms remain outside the pilot. No hosted agent or paid Linear account
-is needed to run the tests.
+The [Linear guide](plugins/linear/README.md) covers the offline checks and
+current limits. The new tools handle work that needs no question. A separate
+older fixture exercises replies and recovery with a scripted outcome.
+Interactive steering, resume and unattended credentials still need proof
+on the agent-led path.
 
 ## Try the consumer path
 
@@ -27,8 +28,9 @@ make consumer
 
 This builds `dist/linear.tar.gz` from **committed HEAD**, extracts it into a
 fresh profile and exercises the gateway with a simulated model and Linear
-server. Only the archive and test driver are mounted. A zero exit means the
-gateway processed a reply and the simulated issue received one outcome.
+server. Only the archive and test driver are mounted. The checks exercise the
+issue tools through Hermes middleware and the older conversation through
+the gateway. They use synthetic accounts and simulated Linear responses.
 
 Use `make verify` to test changes in your working tree. See the
 [contributor guide](CONTRIBUTING.md), [architecture](ARCHITECTURE.md),

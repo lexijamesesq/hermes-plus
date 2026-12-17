@@ -1,0 +1,346 @@
+"""Issue work initiated from a granted Hermes session."""
+
+import fcntl
+import hashlib
+import json
+import unicodedata
+from collections.abc import Callable
+from uuid import uuid4
+from threading import Event
+from contextvars import Context, ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import aiohttp
+
+from .client import Linear, ProtocolError
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins_context import PluginContext
+
+
+def digest(value: object) -> str:
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def text(value: object, limit: int = 10000) -> str:
+    if (
+        not isinstance(value, str)
+        or not any(unicodedata.category(c)[0] not in "CMZ" for c in value)
+        or "\x00" in value
+        or len(value) > limit
+    ):
+        raise ValueError("Invalid text")
+    return value
+
+
+@dataclass(frozen=True)
+class Change:
+    issue: str
+    revision: int
+    title: str | None
+    steps: list[tuple[str, str]]
+    body: str
+    final: bool
+
+    @classmethod
+    def parse(cls, operation: str, args: dict[str, Any]) -> "Change":
+        issue = text(args.get("issue"), 128)
+        plan = args.get("plan")
+        if not isinstance(plan, list) or not 1 <= len(plan) <= 100:
+            raise ValueError("Invalid checklist")
+        steps = []
+        for step in plan:
+            if not isinstance(step, dict) or set(step) != {"content", "status"}:
+                raise ValueError("Invalid step")
+            status = text(step["status"])
+            if status not in ("pending", "inProgress", "completed", "canceled"):
+                raise ValueError("Unknown step status")
+            if operation == "complete" and status not in ("completed", "canceled"):
+                raise ValueError("Unfinished step")
+            steps.append((text(step["content"]), status))
+        if operation == "start":
+            title = text(args.get("title"), 255)
+            if len(title.splitlines()) != 1 or "\r" in title or "\n" in title:
+                raise ValueError("Invalid title")
+            return cls(issue, 0, title, steps, text(args.get("finding")), False)
+        revision = args.get("revision")
+        if type(revision) is not int or revision < 1:
+            raise ValueError("Missing revision")
+        if operation == "complete":
+            if not any(status == "completed" for _, status in steps):
+                raise ValueError("No completed work")
+            body = text(args.get("result")) + "\n\n" + text(args.get("evidence"))
+        else:
+            body = text(args.get("progress"))
+        return cls(issue, revision, None, steps, body, operation == "complete")
+
+
+def origin(ctx: "PluginContext", session_id: object) -> str:
+    from gateway.session_context import get_session_env
+
+    grants = ctx.get_config("origins")
+    if (
+        not isinstance(grants, dict)
+        or ctx.in_delegated_child(include_subprocesses=True)
+        or ctx.fork_origin()
+    ):
+        raise ValueError("Ungrantable turn")
+    cron = ctx.current_cron_execution()
+    if cron is not None:
+        platform, actor, route = "cron", text(cron.job_id), text(cron.execution_id)
+    else:
+        platform = text(get_session_env("HERMES_SESSION_PLATFORM"))
+        actor = text(get_session_env("HERMES_SESSION_USER_ID"))
+        if actor != get_session_env("HERMES_SESSION_ACTOR_ID"):
+            raise ValueError("Different or mixed actor")
+        route = text(get_session_env("HERMES_SESSION_CHAT_ID"))
+        mid = text(get_session_env("HERMES_SESSION_MESSAGE_ID"))
+        # The host mirrors its session ID into process defaults. An unbound
+        # message must not acquire authority from those same defaults.
+        if platform == "cron" or mid == Context().run(
+            get_session_env, "HERMES_SESSION_MESSAGE_ID"
+        ):
+            raise ValueError("Unbound turn")
+        if text(session_id) != get_session_env("HERMES_SESSION_ID"):
+            raise ValueError("Different session")
+    allowed = grants.get(platform)
+    if not isinstance(allowed, list) or actor not in allowed:
+        raise ValueError("Origin not granted")
+    return digest([platform, actor, route, text(session_id)])
+
+
+def reject(reason: str) -> str:
+    return json.dumps({"accepted": False, "error": reason})
+
+
+async def submit(
+    ctx: "PluginContext", owner: str, change: Change, active: Callable[[], bool]
+) -> str:
+    from agent.secret_scope import serves_routed_profile
+    from gateway.platforms._shared import get_scoped_secret
+
+    if serves_routed_profile():
+        return reject("Use a dedicated profile")
+    store = ctx.state
+    workspace, app, operator = (
+        text(ctx.get_config(k)) for k in ("workspace", "app", "operator")
+    )
+    account = digest([workspace, app, operator, owner])
+    key = "issue:" + digest(change.issue)
+    stamp = digest(vars(change))
+    store.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (store.data_dir / key).open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return reject("Issue busy. Retry the same change.")
+        saved = store.get(key)
+        if saved is None:
+            if change.revision:
+                return reject("Start the issue first")
+            saved = {"owner": account, "revision": 0, "phase": "new"}
+        if not isinstance(saved, dict) or saved.get("owner") != account:
+            return reject("Different owner or unreadable issue")
+        phase = saved.get("phase")
+        if phase in ("open", "done") and saved.get("stamp") == stamp:
+            return json.dumps(
+                {"accepted": True, "revision": saved["revision"], "replayed": True}
+            )
+        if phase not in ("new", "open") and saved.get("stamp") != stamp:
+            return reject("Resolve the outstanding change first")
+        if (
+            phase not in ("new", "open", "opened", "planning", "planned", "publishing")
+            or saved.get("revision") != change.revision
+        ):
+            return reject("Check issue state before continuing")
+        token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
+        async with aiohttp.ClientSession() as http:
+            api = Linear(http)
+            if not await api.verify(token, workspace, app, change.issue):
+                return reject("Linear account or issue unavailable")
+
+            def checkpoint(state: str) -> None:
+                saved["phase"] = state
+                store.set(key, saved)
+
+            if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+                return reject("Credential changed during verification")
+            saved["stamp"] = stamp
+            if phase == "new":
+                checkpoint("opening")
+                saved["session"] = await api.start(token, change.issue)
+                checkpoint("opened")
+            sid = text(saved["session"])
+
+            async def allow_write() -> bool:
+                if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
+                    return False
+                replies = await api.prompts(
+                    token,
+                    workspace=workspace,
+                    app=app,
+                    session=sid,
+                    issue=change.issue,
+                    actor=operator,
+                )
+                if replies:
+                    checkpoint("stopped" if any(p.stop for p in replies) else "input")
+                    return False
+                return active() and bool(
+                    get_scoped_secret("LINEAR_AGENT_TOKEN") == token
+                )
+
+            if phase == "publishing":
+                if not await api.check_activity(
+                    token,
+                    text(saved["activity"]),
+                    session=sid,
+                    workspace=workspace,
+                    app=app,
+                    issue=change.issue,
+                    body=change.body,
+                    final=change.final,
+                ):
+                    return reject("Activity unconfirmed. Do not repeat it.")
+            else:
+                if phase != "planned":
+                    if not await allow_write():
+                        return reject("Review Linear input or changed access")
+                    if phase == "planning":
+                        if not await api.check_plan(
+                            token,
+                            sid,
+                            change.steps,
+                            change.title,
+                            workspace=workspace,
+                            app=app,
+                            issue=change.issue,
+                        ):
+                            return reject("Plan unconfirmed. Do not repeat it.")
+                    else:
+                        checkpoint("planning")
+                        await api.plan(token, sid, change.steps, title=change.title)
+                    checkpoint("planned")
+                if not await allow_write():
+                    return reject("Review Linear input or changed access")
+                saved["activity"] = str(uuid4())
+                checkpoint("publishing")
+                await api.publish(
+                    token,
+                    sid,
+                    "response" if change.final else "thought",
+                    change.body,
+                    activity_id=saved["activity"],
+                )
+            saved["revision"] = change.revision + 1
+            checkpoint("done" if change.final else "open")
+            return json.dumps({"accepted": True, "revision": saved["revision"]})
+
+
+def register_work(ctx: "PluginContext") -> None:
+    # A copied session context alone outlives its turn. Only a matching
+    # invocation from Hermes can consume this one-use authorization.
+    invocation: ContextVar[tuple[str, Event] | None] = ContextVar(
+        "linear_call", default=None
+    )
+
+    def execute(
+        tool_name: str,
+        args: dict[str, Any],
+        next_call: Callable[[], Any],
+        session_id: str = "",
+        tool_call_id: str = "",
+        **_: Any,
+    ) -> Any:
+        if not tool_call_id or not tool_name.startswith("linear_session_"):
+            return next_call()
+        ended = Event()
+        token = invocation.set((digest([session_id, tool_name, args]), ended))
+        try:
+            return next_call()
+        finally:
+            ended.set()
+            invocation.reset(token)
+
+    ctx.register_middleware("tool_execution", execute)
+
+    def add(operation: str, description: str, fields: list[str]) -> None:
+        async def handler(args: dict[str, Any], session_id: str = "") -> str:
+            try:
+                permit = invocation.get()
+                invocation.set(None)
+                if (
+                    not permit
+                    or permit[1].is_set()
+                    or permit[0] != digest([session_id, name, args])
+                ):
+                    return reject("Use a current Hermes tool call")
+                owner = origin(ctx, session_id)
+                change = Change.parse(operation, args)
+                return await submit(
+                    ctx,
+                    owner,
+                    change,
+                    lambda: not permit[1].is_set() and origin(ctx, session_id) == owner,
+                )
+            except (ValueError, KeyError, TypeError):
+                return reject("Check the current turn, grants and work fields")
+            except (RuntimeError, OSError, ProtocolError):
+                return reject("Unconfirmed. Inspect the issue before retrying.")
+
+        schema: dict[str, Any] = {
+            "issue": {"type": "string", "description": "Linear issue UUID"},
+            "plan": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "inProgress", "completed", "canceled"],
+                        },
+                    },
+                    "required": ["content", "status"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        for name in fields:
+            schema[name] = {"type": "integer" if name == "revision" else "string"}
+        name = "linear_session_" + operation
+        ctx.register_tool(
+            name=name,
+            toolset="linear-work",
+            is_async=True,
+            handler=handler,
+            schema={
+                "name": name,
+                "description": description
+                + " Publish only issue-safe content. Supply the full checklist.",
+                "parameters": {
+                    "type": "object",
+                    "properties": schema,
+                    "required": list(schema),
+                    "additionalProperties": False,
+                },
+            },
+        )
+
+    add(
+        "start",
+        "Open a session on an existing issue with your title, finding and plan.",
+        ["title", "finding"],
+    )
+    add(
+        "update",
+        "Report meaningful progress using the last accepted revision.",
+        ["revision", "progress"],
+    )
+    add(
+        "complete",
+        "After verifying the result at its source, publish the outcome and evidence using the last accepted revision.",
+        ["revision", "result", "evidence"],
+    )

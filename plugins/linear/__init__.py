@@ -1,4 +1,4 @@
-"""Native Hermes tools for one preconfigured issue conversation."""
+"""Register Linear issue tools or the original offline fixture."""
 
 import hashlib
 import json
@@ -58,6 +58,12 @@ def can_connect(store: "PluginState") -> bool:
 
 
 def register(ctx: "PluginContext") -> None:
+    if ctx.get_config("origins") is not None:
+        from .work import register_work
+
+        register_work(ctx)
+        return
+
     from gateway.session_context import bound_session_env
 
     cancellation = Cancellation()

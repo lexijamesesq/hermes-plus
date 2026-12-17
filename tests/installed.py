@@ -64,6 +64,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             },
         }
     }
+    if case.startswith("issue-"):
+        config["plugins"]["entries"]["linear"]["settings"] = {
+            "workspace": "workspace",
+            "app": "app",
+            "operator": "operator",
+            "origins": {"slack": ["owner"]},
+        }
     (home / "config.yaml").write_text(json.dumps(config))
     from hermes_cli.plugins import discover_plugins
     from tools.registry import registry
@@ -110,12 +117,55 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             "app": True,
             "active": True,
         }
-        if case == "wrong-app":
+        if case in ("wrong-app", "issue-denied"):
             owner["id"] = "other"
         if case == "wrong-workspace":
             owner["organization"]["id"] = "other"
         data: dict[str, object]
-        if "viewer" in query:
+        if "query CheckActivity" in query:
+            receipt = next(
+                row["variables"]["input"]
+                for row in reversed(records)
+                if "agentActivityCreate" in row["query"]
+            )
+            data = {
+                "agentActivity": {
+                    "id": receipt["id"],
+                    "ephemeral": False,
+                    "archivedAt": None,
+                    "signal": None,
+                    "user": {"id": "app"},
+                    "agentSession": {
+                        "id": "chat",
+                        "issue": {"id": "issue"},
+                        "appUser": owner,
+                    },
+                    "content": {
+                        "__typename": "AgentActivityResponseContent",
+                        "body": "other result"
+                        if case == "issue-false-match"
+                        else receipt["content"]["body"],
+                    },
+                }
+            }
+        elif "query CheckPlan" in query:
+            latest = next(
+                row["variables"]["input"]
+                for row in reversed(records)
+                if "agentSessionUpdate" in row["query"]
+            )
+            data = {
+                "agentSession": {
+                    "id": "chat",
+                    "issue": {"id": "issue"},
+                    "appUser": owner,
+                    "plan": {"entries": latest["plan"]},
+                    "summary": latest.get("summary"),
+                    "archivedAt": None,
+                    "dismissedAt": None,
+                }
+            }
+        elif "viewer" in query:
             if (case == "incomplete" and len(records) == 1) or request.headers.get(
                 "Authorization"
             ) == "Bearer unavailable":
@@ -130,6 +180,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
+            if case == "issue-lost-start":
+                return web.Response(status=503)
             if case.startswith("limited-create"):
                 return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
@@ -157,6 +209,16 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case.startswith("limited-plan"):
                 return web.Response(status=429, headers={"Retry-After": "999999"})
             status = body["variables"]["input"]["plan"][0]["status"]
+            if case == "issue-lost-checklist" and all(
+                step["status"] == "completed"
+                for step in body["variables"]["input"]["plan"]
+            ):
+                return web.Response(status=503)
+            if case in ("issue-stop", "issue-reply") and all(
+                step["status"] == "completed"
+                for step in body["variables"]["input"]["plan"]
+            ):
+                prompts.insert(0, prompt("new", case == "issue-stop"))
             if (case == "lost-plan" and status == "inProgress") or (
                 case.startswith("lost-completion") and status == "completed"
             ):
@@ -168,6 +230,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 prompts.insert(0, prompt("stop", True))
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
+            if (
+                case in ("issue-lost-result", "issue-false-match")
+                and body["variables"]["input"]["content"]["type"] == "response"
+            ):
+                return web.Response(status=503)
             if case == "lost-question" and "Which sample?" in json.dumps(body):
                 return web.json_response(
                     {"errors": [{"message": "lost question response"}]}
@@ -260,6 +327,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-completion-stop":
                     prompts.insert(0, prompt("stop", True))
         else:
+            if (
+                case == "issue-read-outage"
+                and sum(r["query"] == query for r in records) == 1
+            ):
+                return web.Response(status=503)
             if case == "gateway-storage-refusal" and len(prompts) > 1:
                 return web.Response(status=403, headers={"Retry-After": "180"})
             if case == "limited-access":
@@ -395,6 +467,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         raise
                 return "PRIVATE_MODEL_OUTPUT"
 
+            if case.startswith("issue-"):
+                from issue_work import exercise
+
+                await exercise(case, records, prompts)
+                return
             adapter = make()
             assert not tool("start", platform="slack"), "unexpected non-scheduled start"
             from cron.scheduler import _CronRunScope
@@ -1504,6 +1581,15 @@ if __name__ == "__main__":
     import sys
 
     cases = (
+        "issue-work",
+        "issue-read-outage",
+        "issue-stop",
+        "issue-reply",
+        "issue-lost-start",
+        "issue-lost-checklist",
+        "issue-lost-result",
+        "issue-false-match",
+        "issue-denied",
         "expired-request",
         "broken-state",
         "active-broken-state",

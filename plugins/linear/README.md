@@ -1,10 +1,7 @@
-# Linear session pilot
+# Linear issue sessions
 
-This pilot handles one scheduled finding in a disposable Hermes profile.
-A trusted scheduled job requests a conversation. Linear shows a plan and a
-question on a preselected issue. The designated human's answer opens a private
-Hermes turn. The agent can confirm a predefined public outcome. The plugin
-never forwards ordinary model output, tool results or pairing notices.
+An agent working on an existing issue can publish its own plan, progress
+and result. Use a disposable profile and simulated provider during development.
 
 ## Try it in isolation
 
@@ -16,7 +13,53 @@ substitutes a model response. It needs no credentials or external network
 after the image download. Run `make consumer` for the committed archive.
 See the [design and recovery notes](DESIGN.md).
 
-## Configure a test profile
+## Agent-led work
+
+The installed tests use these settings with synthetic identities. The host
+also needs the `linear-work` toolset on the originating platform and a scoped
+`LINEAR_AGENT_TOKEN` for the Linear app user. Use a dedicated profile.
+
+```yaml
+plugins:
+  enabled: [linear]
+  entries:
+    linear:
+      settings:
+        workspace: workspace-uuid
+        app: linear-app-user-uuid
+        operator: linear-human-uuid
+        origins:
+          slack: [authorized-user-id]
+```
+
+Grant only trusted IDs on each platform. A grant covers every accessible
+issue in the configured workspace. Keep private material out of tool inputs.
+Hermes runs the work locally. The agent decides which issue-safe text to send.
+
+1. Call `linear_session_start` with the issue UUID, title, finding and plan.
+   Give each step content and a status of `pending`, `inProgress`,
+   `completed` or `canceled`.
+2. Call `linear_session_update` with the issue, last accepted revision,
+   progress and full revised plan when something meaningful changes.
+3. Verify the outcome in its source system. Call `linear_session_complete`
+   with the issue, revision, final plan, result and checkable evidence.
+   Finish or cancel every step and complete at least one.
+
+Stay in the original Hermes session. After a lost reply, retry the identical
+call to check recorded progress. An uncertain session creation requires
+reconciliation on the issue. Keep the profile state intact. A new instruction
+or Stop observed before publication blocks further updates. This path has
+no background listener, cancellation of running work or resume yet.
+
+## Legacy scheduled fixture
+
+This pilot handles one scheduled finding in a disposable Hermes profile.
+A trusted scheduled job requests a conversation. Linear shows a plan and a
+question on a preselected issue. The designated human's answer opens a private
+Hermes turn. The agent can confirm a predefined public outcome. The plugin
+never forwards ordinary model output, tool results or pairing notices.
+
+### Configure a test profile
 
 Copy this directory as `plugins/linear` beneath a fresh Hermes home. Set
 `LINEAR_AGENT_TOKEN` through the profile's secret provider to a short-lived

@@ -31,6 +31,28 @@ mutation Publish($input: AgentActivityCreateInput!) {
 """
 
 
+CHECK_PLAN = """
+query CheckPlan($session: String!) {
+  agentSession(id: $session) {
+    id issue { id } appUser { id organization { id } }
+    dismissedAt archivedAt summary plan
+  }
+}
+"""
+CHECK_ACTIVITY = """
+query CheckActivity($id: String!) {
+  agentActivity(id: $id) {
+    id archivedAt ephemeral signal user { id }
+    agentSession { id issue { id } appUser { id organization { id } } }
+    content {
+      __typename
+      ... on AgentActivityResponseContent { body }
+      ... on AgentActivityThoughtContent { body }
+    }
+  }
+}
+"""
+
 READBACK = """
 query Readback($session: String!, $kind: String!) {
   agentSession(id: $session) {
@@ -139,7 +161,8 @@ class Linear:
             return data
         result = data.get(field) if isinstance(data, dict) else None
         if not isinstance(result, dict) or (
-            field != "agentSession" and result.get("success") is not True
+            field not in ("agentSession", "agentActivity")
+            and result.get("success") is not True
         ):
             raise ProtocolError("Linear did not confirm the operation")
         return result
@@ -173,23 +196,111 @@ class Linear:
         return sid
 
     async def plan(
-        self, token: str, session: str, steps: Sequence[tuple[str, str]]
+        self,
+        token: str,
+        session: str,
+        steps: Sequence[tuple[str, str]],
+        *,
+        title: str | None = None,
     ) -> None:
         plan = [{"content": text, "status": status} for text, status in steps]
         await self._request(
             token,
             PLAN,
-            {"session": session, "input": {"plan": plan}},
+            {
+                "session": session,
+                "input": {"plan": plan, **({"summary": title} if title else {})},
+            },
             "agentSessionUpdate",
         )
 
-    async def publish(self, token: str, session: str, kind: str, body: str) -> None:
+    async def publish(
+        self,
+        token: str,
+        session: str,
+        kind: str,
+        body: str,
+        *,
+        activity_id: str | None = None,
+    ) -> None:
         if kind not in {"thought", "elicitation", "response", "error"}:
             raise ValueError("Unsupported public activity")
         if not isinstance(body, str) or not body.strip():
             raise ValueError("Expected a public text update")
-        activity = {"agentSessionId": session, "content": {"type": kind, "body": body}}
+        activity: dict[str, Any] = {
+            "agentSessionId": session,
+            "content": {"type": kind, "body": body},
+        }
+        if activity_id is not None:
+            activity["id"] = activity_id
         await self._request(token, PUBLISH, {"input": activity}, "agentActivityCreate")
+
+    async def check_plan(
+        self,
+        token: str,
+        session: str,
+        steps: list[tuple[str, str]],
+        title: str | None,
+        *,
+        workspace: str,
+        app: str,
+        issue: str,
+    ) -> bool:
+        record = await self._request(
+            token, CHECK_PLAN, {"session": session}, "agentSession"
+        )
+        if (
+            record.get("id") != session
+            or _closed(record)
+            or record["issue"]["id"] != issue
+            or record["appUser"]["id"] != app
+            or record["appUser"]["organization"]["id"] != workspace
+        ):
+            return False
+        plan = record.get("plan")
+        return (
+            isinstance(plan, dict)
+            and plan.get("entries") == [{"content": c, "status": s} for c, s in steps]
+            and (title is None or record.get("summary") == title)
+        )
+
+    async def check_activity(
+        self,
+        token: str,
+        activity_id: str,
+        *,
+        session: str,
+        workspace: str,
+        app: str,
+        issue: str,
+        body: str,
+        final: bool,
+    ) -> bool:
+        row = await self._request(
+            token, CHECK_ACTIVITY, {"id": activity_id}, "agentActivity"
+        )
+        try:
+            target = row["agentSession"]
+            return bool(
+                row["id"] == activity_id
+                and row["archivedAt"] is None
+                and row["ephemeral"] is False
+                and row["signal"] is None
+                and row["user"]["id"] == app
+                and target["id"] == session
+                and target["issue"]["id"] == issue
+                and target["appUser"]["id"] == app
+                and target["appUser"]["organization"]["id"] == workspace
+                and row["content"]["__typename"]
+                == (
+                    "AgentActivityResponseContent"
+                    if final
+                    else "AgentActivityThoughtContent"
+                )
+                and row["content"]["body"] == body
+            )
+        except (KeyError, TypeError):
+            raise ProtocolError("Incomplete activity evidence") from None
 
     async def matches_write(
         self,
