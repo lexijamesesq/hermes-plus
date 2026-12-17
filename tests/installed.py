@@ -130,7 +130,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 },
             }
         elif "agentSessionCreateOnIssue" in query:
-            if case == "limited-create":
+            if case.startswith("limited-create"):
                 return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
                 "interrupted",
@@ -152,7 +152,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
-            if case == "limited-plan":
+            if case.startswith("limited-plan"):
                 return web.Response(status=429, headers={"Retry-After": "999999"})
             status = body["variables"]["input"]["plan"][0]["status"]
             if (case == "lost-plan" and status == "inProgress") or (
@@ -418,11 +418,34 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 base = time.time()
                 limit = {
                     "limited-create": 60,
+                    "limited-create-storage": 60,
                     "limited-plan": 86401,
+                    "limited-plan-storage": 60,
                     "limited-access": 155,
                 }[case]
                 real_sleep = asyncio.sleep
                 elapsed = 0.0
+
+                if case.endswith("-storage"):
+                    persist = adapter.store.set
+
+                    def outage_after_create(name: str, value: object) -> None:
+                        operation = (
+                            "agentSessionUpdate"
+                            if case == "limited-plan-storage"
+                            else "agentSessionCreateOnIssue"
+                        )
+                        if elapsed == 0 and any(
+                            operation in row["query"] for row in records
+                        ):
+                            raise OSError("PRIVATE_DISK")
+                        persist(name, value)
+
+                    patches.enter_context(
+                        patch.object(
+                            adapter.store, "set", side_effect=outage_after_create
+                        )
+                    )
 
                 async def advance_clock(delay: float) -> None:
                     nonlocal elapsed
@@ -444,9 +467,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 assert len(notices) == 1
                 assert (
                     len(records)
-                    == {"limited-create": 2, "limited-plan": 3, "limited-access": 5}[
-                        case
-                    ]
+                    == {
+                        "limited-create": 2,
+                        "limited-create-storage": 2,
+                        "limited-plan": 3,
+                        "limited-plan-storage": 3,
+                        "limited-access": 5,
+                    }[case]
                 ), "Retried Linear while throttled"
                 assert (
                     sum("agentSessionCreateOnIssue" in r["query"] for r in records) == 1
@@ -1211,7 +1238,9 @@ if __name__ == "__main__":
         "access-renewed",
         "access-transient",
         "limited-create",
+        "limited-create-storage",
         "limited-plan",
+        "limited-plan-storage",
         "limited-access",
         "lost-result-backoff",
         "lost-result-outage",

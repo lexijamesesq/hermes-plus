@@ -301,21 +301,28 @@ class Sessions(BasePlatformAdapter):
                 await self.hold(run, stopped=True)
                 return
             except ProtocolError as error:
-                pending = run or self.store.get("request")
+                # A failed mutation may already have consumed the request.
+                pending = (
+                    run
+                    if isinstance(error, AccessDenied) and run
+                    else self.store.get("run") or self.store.get("request")
+                )
                 # Withdrawal must take priority over writing a retry timestamp.
                 if not (
                     isinstance(error, AccessDenied)
                     and valid_record(pending)
                     and await self.access_lost(pending)
                 ):
-                    if error.retry_after:
+                    if (
+                        error.retry_after
+                        and valid_record(pending)
+                        and pending.get("phase") != "opening"
+                    ):
                         try:
                             self.store.set(
                                 "provider_after", time.time() + error.retry_delay()
                             )
                         except STATE_ERRORS:
-                            if not valid_record(pending):
-                                raise
                             await self.hold(pending)
                             return
                     raise
