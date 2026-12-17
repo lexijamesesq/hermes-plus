@@ -133,6 +133,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case.startswith("limited-create"):
                 return web.Response(status=429, headers={"Retry-After": "3600"})
             if case in {
+                "notice-unreadable",
+                "notice-health",
                 "interrupted",
                 "notice-retry",
                 "notice-partial",
@@ -330,6 +332,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 assert "LINEAR_AGENT_TOKEN" not in child
                 assert child["HERMES_HOME"] == str(home)
                 notices.append(kwargs["input"])
+                if case == "notice-health" and len(notices) == 2:
+                    raise subprocess.TimeoutExpired(
+                        command, 30, output="PRIVATE_TIMEOUT"
+                    )
+                if case == "notice-health" and len(notices) == 1:
+                    return subprocess.CompletedProcess(
+                        command, 0, '{"success":true,"skipped":true}', ""
+                    )
                 if case == "notice-timeout" and len(notices) == 1:
                     raise subprocess.TimeoutExpired(command, 30)
                 if len(notices) == 1:
@@ -500,6 +510,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 await adapter.disconnect()
                 return
             if case in {
+                "notice-unreadable",
+                "notice-health",
                 "interrupted",
                 "notice-retry",
                 "notice-partial",
@@ -515,6 +527,82 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert type(error).__name__ == "ProtocolError"
                 await adapter.disconnect()
                 restarted = make()
+                if case == "notice-unreadable":
+                    del os.environ["LINEAR_AGENT_TOKEN"]
+                    from gateway.status import flush_runtime_status, read_runtime_status
+
+                    state = restarted.store.path
+                    previous = state.read_bytes()
+                    state.write_text("PRIVATE_DAMAGED")
+                    assert await restarted.connect()
+                    assert restarted.send_path_degraded
+                    assert flush_runtime_status()
+                    row = (read_runtime_status() or {})["platforms"]["linearsessions"]
+                    assert row.get("needs_attention") and "PRIVATE" not in json.dumps(
+                        row
+                    )
+                    state.write_bytes(previous)
+                    assert restarted.listener
+                    await asyncio.wait_for(restarted.listener, timeout=5)
+                    assert len(notices) == 1 and not restarted.send_path_degraded
+                    await restarted.disconnect()
+                    assert flush_runtime_status()
+                    return
+                if case == "notice-health":
+                    from gateway.status import flush_runtime_status, read_runtime_status
+                    import time
+
+                    base = time.time()
+
+                    def status() -> dict[str, Any]:
+                        assert flush_runtime_status()
+                        snapshot = read_runtime_status()
+                        assert snapshot
+                        return cast(
+                            dict[str, Any], snapshot["platforms"]["linearsessions"]
+                        )
+
+                    for step, offset in enumerate((0, 310, 620)):
+                        fresh = make()
+                        with patch("time.time", return_value=base + offset):
+                            assert await fresh.connect()
+                            if step:
+                                assert status()["state"] == "retrying", (
+                                    "Restart hid a pending notice"
+                                )
+                            async with asyncio.timeout(4):
+                                while len(notices) <= step:
+                                    await asyncio.sleep(0.01)
+                                while not (
+                                    fresh.send_path_degraded
+                                    if step < 2
+                                    else fresh.store.get("notice_sent")
+                                ):
+                                    assert fresh.listener and not fresh.listener.done()
+                                    await asyncio.sleep(0.01)
+                            row = status()
+                            if step < 2:
+                                assert (
+                                    row["state"] == "retrying"
+                                    and row["needs_attention"]
+                                )
+                                assert "notice" in row[
+                                    "error_code"
+                                ] and "PRIVATE" not in json.dumps(row)
+                            else:
+                                assert row["state"] == "connected" and not row.get(
+                                    "needs_attention"
+                                )
+                                assert not fresh.send_path_degraded
+                            await fresh.disconnect()
+                    assert (
+                        len(notices) == 3
+                        and sum(
+                            "agentSessionCreateOnIssue" in r["query"] for r in records
+                        )
+                        == 1
+                    )
+                    return
                 if case == "notice-profile":
                     from hermes_constants import set_hermes_home_override
 
@@ -784,7 +872,38 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     prompts.insert(0, prompt("stop", True))
                 if case == "gateway-edit":
                     prompts[0]["content"]["body"] = "PRIVATE_EDIT"
-                if case.startswith("gateway-storage"):
+                if case == "gateway-unreadable":
+                    path = adapter.store.path
+                    intact = path.read_bytes()
+                    slept = asyncio.sleep
+                    restored = False
+
+                    async def restore(delay: float) -> None:
+                        nonlocal restored
+                        if asyncio.current_task() is adapter.listener:
+                            if not restored:
+                                assert cancelled.is_set() or notices
+                                assert adapter.send_path_degraded
+                                path.write_bytes(intact)
+                                restored = True
+                            await slept(0)
+                        else:
+                            await slept(delay)
+
+                    path.write_text("PRIVATE_BROKEN_STATE")
+                    try:
+                        with patch("asyncio.sleep", restore):
+                            assert await adapter.connect()
+                            assert adapter.listener
+                            await asyncio.wait_for(adapter.listener, timeout=5)
+                            assert restored and not adapter.has_fatal_error
+                    finally:
+                        if not restored:
+                            path.write_bytes(intact)
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert not adapter.send_path_degraded
+                    await make().poll()
+                elif case.startswith("gateway-storage"):
                     save = adapter.store.set
 
                     def fail_save(name: str, value: object) -> None:
@@ -1284,6 +1403,8 @@ if __name__ == "__main__":
         "wrong-issue",
         "stop",
         "interrupted",
+        "notice-unreadable",
+        "notice-health",
         "notice-retry",
         "notice-partial",
         "notice-error",
@@ -1330,6 +1451,7 @@ if __name__ == "__main__":
         "gateway-denied",
         "gateway-storage",
         "gateway-storage-read",
+        "gateway-unreadable",
         "gateway-storage-final",
         "gateway-storage-refusal",
         "gateway-edit",

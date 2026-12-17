@@ -45,11 +45,16 @@ def can_connect(store: "PluginState") -> bool:
     from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
 
-    return not serves_routed_profile() and bool(
-        get_scoped_secret("LINEAR_AGENT_TOKEN")
-        or store.get("run")
-        or store.get("request")
-    )
+    if serves_routed_profile():
+        return False
+    if get_scoped_secret("LINEAR_AGENT_TOKEN"):
+        return True
+    try:
+        return bool(store.get("run") or store.get("request"))
+    except (OSError, RuntimeError, ValueError):
+        # Let the listener report unreadable state and wait for recovery.
+        # No provider request is possible without a credential.
+        return True
 
 
 def register(ctx: "PluginContext") -> None:

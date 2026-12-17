@@ -64,10 +64,52 @@ class Sessions(BasePlatformAdapter):
         self._verified_digest: bytes | None = None
         self._admitted: tuple[str, Record] | None = None
         self.listener: asyncio.Task[None] | None = None
+        self._degraded = False
+
+    DEGRADED_STATUS_CODE = "linear_notice_pending"
+    DEGRADED_STATUS_MESSAGE = "Check Linear recovery delivery and profile storage."
+
+    @property
+    def send_path_degraded(self) -> bool:
+        return self._degraded
+
+    def _mark_degraded(self) -> None:
+        self._write_runtime_status_safe(
+            "linear_recovery",
+            platform_state="retrying",
+            needs_attention=True,
+            error_code=self.DEGRADED_STATUS_CODE,
+            error_message=self.DEGRADED_STATUS_MESSAGE,
+        )
+
+    def recovery_pending(self) -> bool:
+        guard = self.cancellation
+        if guard.pending is not None or guard.warned:
+            return True
+        run = self.store.get("run")
+        if isinstance(run, dict) and run.get("phase") in ("done", "stopped"):
+            return False
+        return self.store.get("notice_sent") is not True and bool(
+            guard.retry_at or self.store.get("notice_after") is not None
+        )
+
+    def report_health(self, pending: bool) -> None:
+        if pending and self._degraded:
+            # The earlier status write may have shared the storage outage.
+            self._mark_degraded()
+        elif pending != self._degraded:
+            self._degraded = pending
+            if pending:
+                log.error(self.DEGRADED_STATUS_MESSAGE)
+            self._mark_connected()
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not can_connect(self.store):
             return False
+        try:
+            self._degraded = self.recovery_pending()
+        except STATE_ERRORS:
+            self._degraded = True
         if self.listener is None or self.listener.done():
             self.listener = asyncio.create_task(self.listen())
         self._mark_connected()
@@ -81,7 +123,11 @@ class Sessions(BasePlatformAdapter):
             self.listener = None
         if self._admitted is not None:
             _, admitted = self._admitted
-            if self.store.get("confirmation") != admitted:
+            try:
+                confirmed = self.store.get("confirmation") == admitted
+            except STATE_ERRORS:
+                confirmed = False
+            if not confirmed:
                 with suppress(HoldPending):
                     await self.hold(admitted)
             else:
@@ -91,10 +137,42 @@ class Sessions(BasePlatformAdapter):
 
     async def listen(self) -> None:
         while True:
+            try:
+                await self.listen_until_idle()
+                return
+            except STATE_ERRORS as error:
+                # Hermes wraps unreadable JSON in RuntimeError. Do not retry
+                # unrelated programming errors just because they share its type.
+                try:
+                    self.store.get("run")
+                except STATE_ERRORS:
+                    pass
+                else:
+                    if not isinstance(error, OSError):
+                        self.poll_failed()
+                        return
+                self.report_health(True)
+                if self._admitted is not None:
+                    with suppress(HoldPending):
+                        await self.hold(self._admitted[1])
+                await asyncio.sleep(30)
+            except Exception:
+                self.poll_failed()
+                return
+
+    def poll_failed(self) -> None:
+        log.error(
+            "Linear session polling paused. Check the local state before restarting."
+        )
+        self._set_fatal_error("linear_poll", "Local session failure", retryable=False)
+
+    async def listen_until_idle(self) -> None:
+        while True:
             delay: float = 5
             try:
                 await self.poll()
                 if self.cancellation.pending is not None:
+                    self.report_health(True)
                     await asyncio.sleep(30)
                     continue
                 if (self.store.get("run") or {}).get("phase") == "waiting":
@@ -104,14 +182,7 @@ class Sessions(BasePlatformAdapter):
                     "Linear session read or write failed. Check the binding and reconcile pending writes."
                 )
                 delay = 60 if isinstance(exc, AccessDenied) else exc.retry_delay()
-            except Exception:
-                log.error(
-                    "Linear session polling paused. Check the local state before restarting."
-                )
-                self._set_fatal_error(
-                    "linear_poll", "Local session failure", retryable=False
-                )
-                return
+            self.report_health(self.recovery_pending())
             stored = self.store.get("run")
             run = self.recovery_record(stored) or stored
             if run is not None and (
