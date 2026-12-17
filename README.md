@@ -12,10 +12,11 @@ finding, revise its checklist and finish with evidence. The agent chooses
 which updates to share. Ordinary model output stays local.
 
 The [Linear guide](plugins/linear/README.md) covers the offline checks and
-current limits. The new tools handle work that needs no question. A separate
-older fixture exercises replies and recovery with a scripted outcome.
-Interactive steering, resume and unattended credentials still need proof
-on the agent-led path.
+current limits. The agent can ask for input or finish independently.
+The designated operator can redirect the same issue and clarify an earlier
+answer. The plugin carries the finding and decisions into private Hermes
+turns. Interruption from Linear, explicit resume and unattended recovery
+still need work.
 
 ## Try the consumer path
 

@@ -43,10 +43,18 @@ class Change:
     steps: list[tuple[str, str]]
     body: str
     final: bool
+    asking: bool = False
 
     @classmethod
     def parse(cls, operation: str, args: dict[str, Any]) -> "Change":
         issue = text(args.get("issue"), 128)
+        if operation == "ask":
+            revision = args.get("revision")
+            if type(revision) is not int or revision < 1:
+                raise ValueError("Missing revision")
+            return cls(
+                issue, revision, None, [], text(args.get("question")), False, True
+            )
         plan = args.get("plan")
         if not isinstance(plan, list) or not 1 <= len(plan) <= 100:
             raise ValueError("Invalid checklist")
@@ -105,6 +113,18 @@ def origin(ctx: "PluginContext", session_id: object) -> str:
             raise ValueError("Unbound turn")
         if text(session_id) != get_session_env("HERMES_SESSION_ID"):
             raise ValueError("Different session")
+        if platform == "linearsessions":
+            from .steering import admission
+
+            mark = admission.get()
+            if (
+                not mark
+                or not mark.started
+                or not mark.live
+                or (route, actor, mid) != (mark.session, mark.operator, mark.message)
+            ):
+                raise ValueError("No authorized instruction")
+            return mark.owner
     allowed = grants.get(platform)
     if not isinstance(allowed, list) or actor not in allowed:
         raise ValueError("Origin not granted")
@@ -123,6 +143,11 @@ async def submit(
 
     if serves_routed_profile():
         return reject("Use a dedicated profile")
+    from .steering import admission, outstanding
+
+    mark = admission.get()
+    if mark and (mark.issue != change.issue or not mark.live):
+        return reject("Different issue")
     store = ctx.state
     workspace, app, operator = (
         text(ctx.get_config(k)) for k in ("workspace", "app", "operator")
@@ -140,11 +165,28 @@ async def submit(
         if saved is None:
             if change.revision:
                 return reject("Start the issue first")
-            saved = {"owner": account, "revision": 0, "phase": "new"}
+            saved = {
+                "owner": account,
+                "origin": owner,
+                "issue": change.issue,
+                "revision": 0,
+                "phase": "new",
+                "seen": [],
+                "title": change.title,
+                "plan": [{"content": c, "status": s} for c, s in change.steps],
+                "history": [{"finding": change.body}],
+            }
         if not isinstance(saved, dict) or saved.get("owner") != account:
             return reject("Different owner or unreadable issue")
+        if saved.get("reserved") or saved.get("message") != (
+            mark.message if mark else None
+        ):
+            return reject("Continue in the authorized Linear turn")
         phase = saved.get("phase")
-        if phase in ("open", "done") and saved.get("stamp") == stamp:
+        if (
+            phase in ("open", "done", "waiting")
+            and saved.get("accepted_stamp") == stamp
+        ):
             return json.dumps(
                 {"accepted": True, "revision": saved["revision"], "replayed": True}
             )
@@ -188,6 +230,7 @@ async def submit(
                     issue=change.issue,
                     actor=operator,
                 )
+                replies = outstanding(saved, replies)
                 if replies:
                     checkpoint("stopped" if any(p.stop for p in replies) else "input")
                     return False
@@ -205,10 +248,11 @@ async def submit(
                     issue=change.issue,
                     body=change.body,
                     final=change.final,
+                    asking=change.asking,
                 ):
                     return reject("Activity unconfirmed. Do not repeat it.")
             else:
-                if phase != "planned":
+                if phase != "planned" and not change.asking:
                     if not await allow_write():
                         return reject("Review Linear input or changed access")
                     if phase == "planning":
@@ -233,17 +277,32 @@ async def submit(
                 await api.publish(
                     token,
                     sid,
-                    "response" if change.final else "thought",
+                    "response"
+                    if change.final
+                    else "elicitation"
+                    if change.asking
+                    else "thought",
                     change.body,
                     activity_id=saved["activity"],
                 )
-            saved["checklist"] = checklist
+            if not change.asking:
+                saved["checklist"] = checklist
+                saved["plan"] = [{"content": c, "status": s} for c, s in change.steps]
+            if change.final:
+                for key_to_clear in ("history", "plan", "title", "seen"):
+                    saved.pop(key_to_clear, None)
+            elif not change.title:
+                kind = "question" if change.asking else "progress"
+                saved["history"].append({kind: change.body})
+            saved["accepted_stamp"] = stamp
             saved["revision"] = change.revision + 1
-            checkpoint("done" if change.final else "open")
+            checkpoint(
+                "done" if change.final else "waiting" if change.asking else "open"
+            )
             return json.dumps({"accepted": True, "revision": saved["revision"]})
 
 
-def register_work(ctx: "PluginContext") -> None:
+def register_work(ctx: "PluginContext", listening: Event) -> None:
     from gateway.session_context import get_session_env
 
     # Only retain live turn identifiers. A tool can outlive its caller.
@@ -252,6 +311,9 @@ def register_work(ctx: "PluginContext") -> None:
 
     def begin(session_id: str, turn_id: str, **_: Any) -> None:
         if session_id and turn_id:
+            from .steering import admit_turn
+
+            admit_turn(ctx)
             with guard:
                 turns[session_id] = (turn_id, get_session_env("HERMES_SESSION_KEY"))
 
@@ -318,13 +380,19 @@ def register_work(ctx: "PluginContext") -> None:
                     or permit[0] != digest([session_id, name, args])
                 ):
                     return reject("Use a current Hermes tool call")
+                if operation == "ask" and not listening.is_set():
+                    return reject("Connect the Linear reply platform before asking")
                 owner = origin(ctx, session_id)
                 change = Change.parse(operation, args)
                 return await submit(
                     ctx,
                     owner,
                     change,
-                    lambda: permit[1]() and origin(ctx, session_id) == owner,
+                    lambda: (
+                        permit[1]()
+                        and (not change.asking or listening.is_set())
+                        and origin(ctx, session_id) == owner
+                    ),
                 )
             except (ValueError, KeyError, TypeError):
                 return reject("Check the current turn, grants and work fields")
@@ -349,6 +417,8 @@ def register_work(ctx: "PluginContext") -> None:
                 },
             },
         }
+        if operation == "ask":
+            del schema["plan"]
         for name in fields:
             schema[name] = {"type": "integer" if name == "revision" else "string"}
         name = "linear_session_" + operation
@@ -360,7 +430,8 @@ def register_work(ctx: "PluginContext") -> None:
             schema={
                 "name": name,
                 "description": description
-                + " Publish only issue-safe content. Supply the full checklist.",
+                + " Publish only issue-safe content."
+                + ("" if operation == "ask" else " Supply the full checklist."),
                 "parameters": {
                     "type": "object",
                     "properties": schema,
@@ -374,6 +445,11 @@ def register_work(ctx: "PluginContext") -> None:
         "start",
         "Open a session on an existing issue with your title, finding and plan.",
         ["title", "finding"],
+    )
+    add(
+        "ask",
+        "Ask only when input is necessary, then wait for an authorized reply.",
+        ["revision", "question"],
     )
     add(
         "update",

@@ -9,6 +9,7 @@ requires_env:
     password: true
 provides_tools:
   - linear_session_start
+  - linear_session_ask
   - linear_session_update
   - linear_session_complete
   - linear_session_confirm

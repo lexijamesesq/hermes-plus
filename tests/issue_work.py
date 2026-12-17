@@ -3,6 +3,9 @@
 import asyncio
 import json
 from typing import Any
+from collections.abc import Callable
+from gateway.platform_registry import platform_registry
+from gateway.config import PlatformConfig
 
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_cli.lifecycle import invoke_hook
@@ -11,13 +14,17 @@ from tools.registry import registry
 
 
 async def exercise(
-    case: str, records: list[dict[str, Any]], prompts: list[dict[str, Any]]
+    case: str,
+    records: list[dict[str, Any]],
+    prompts: list[dict[str, Any]],
+    prompt: Callable[[str], dict[str, Any]],
 ) -> None:
     async def call(
         operation: str,
         fields: dict[str, Any],
         sid: str = "first",
         actor: str = "owner",
+        message: str = "",
         mixed: bool = False,
         live: bool = True,
         ended: bool = False,
@@ -25,12 +32,12 @@ async def exercise(
     ) -> dict[str, Any]:
         def dispatch() -> dict[str, Any]:
             tokens = set_session_vars(
-                platform="slack",
+                platform="linearsessions" if message else "slack",
                 user_id=actor,
                 actor_id="" if mixed else actor,
-                chat_id="private",
+                chat_id="chat" if message else "private",
                 session_key="room",
-                message_id="origin",
+                message_id=message or "origin",
                 session_id=sid,
             )
             name = "linear_session_" + operation
@@ -76,7 +83,7 @@ async def exercise(
         {"content": "Read backlog", "status": "inProgress"},
         {"content": "Check age", "status": "pending"},
     ]
-    start = dict(
+    start: dict[str, Any] = dict(
         issue="issue",
         title="Investigate queue",
         plan=initial,
@@ -120,6 +127,146 @@ async def exercise(
     progress = dict(
         issue="issue", plan=revised, progress="Three jobs remain", revision=1
     )
+    if case in ("issue-question", "issue-direction"):
+        adapter = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert adapter is not None, "No path from an operator reply to the issue"
+        seen: list[str] = []
+        events: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+        revision = 2 if case == "issue-question" else 1
+
+        queued: asyncio.Queue[Any] = asyncio.Queue()
+        restoring = case == "issue-question"
+
+        async def answer(event: Any) -> str | None:
+            if restoring:
+                await queued.put(event)
+                return None
+            seen.append(event.message_id)
+            body = event.text
+            context = json.loads(body)
+            if event.message_id == "answer":
+                response = await call(
+                    "update",
+                    dict(
+                        progress,
+                        revision=context["revision"],
+                        progress="Checking west region",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+            else:
+                # Both decisions matter. The other region has overdue work,
+                # and one west job is still inside its deadline.
+                jobs = [("east", True), ("west", False)]
+                region = next(
+                    row["operator"].split()[1]
+                    for row in context["history"]
+                    if "operator" in row
+                )
+                overdue_only = context["instruction"] == "Only overdue jobs"
+                count = sum(
+                    1
+                    for site, late in jobs
+                    if site == region and (late or not overdue_only)
+                )
+                response = await call(
+                    "complete",
+                    dict(
+                        issue="issue",
+                        revision=context["revision"],
+                        plan=[dict(step, status="completed") for step in revised],
+                        result=f"{region} queue checked",
+                        evidence=f"Overdue jobs in {region}: {count}",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+            await events.put((body, response))
+            return "PRIVATE_MODEL_TEXT"
+
+        adapter.set_message_handler(answer)
+        query = dict(issue="issue", revision=1, question="Which region?")
+        assert not (await call("ask", query)).get("accepted"), (
+            "Question sent without a listener"
+        )
+        if case == "issue-question":
+            assert await adapter.connect()
+            assert (await call("ask", query)).get("accepted")
+            assert writes()[-1]["content"] == {
+                "type": "elicitation",
+                "body": "Which region?",
+            }
+            assert not (await call("update", dict(progress, revision=2))).get(
+                "accepted"
+            )
+        wrong = prompt("outsider")
+        wrong["user"]["id"] = "stranger"
+        first = prompt("answer")
+        first["content"]["body"] = "Check west only"
+        prompts.extend([wrong, first, first])
+        if case == "issue-direction":
+            assert not (
+                await call("update", dict(progress, progress="Checking west region"))
+            ).get("accepted")
+            assert await adapter.connect()
+        assert not (
+            await call(
+                "update",
+                dict(progress, revision=revision),
+                sid="linear",
+                actor="operator",
+                message="answer",
+            )
+        ).get("accepted")
+        try:
+            if restoring:
+                replay = await asyncio.wait_for(queued.get(), 12)
+                restoring = False
+                await adapter.handle_message(replay)
+            body, response = await asyncio.wait_for(events.get(), 12)
+            assert response.get("accepted"), response
+            assert (
+                response["revision"] == revision + 1
+                and writes()[-1]["content"]["body"] == "Checking west region"
+            ), response
+            assert (
+                "Check west only" in body
+                and start["finding"] in body
+                and "PRIVATE_ANSWER" not in body
+            )
+            if case == "issue-question":
+                assert "Which region?" in body
+            assert not (
+                await call("update", dict(progress, revision=revision + 1))
+            ).get("accepted")
+            next_prompt = prompt("clarify")
+            next_prompt["content"]["body"] = "Only overdue jobs"
+            prompts.insert(0, next_prompt)
+            body, response = await asyncio.wait_for(events.get(), 12)
+            assert response.get("accepted"), response
+            assert all(
+                value in body
+                for value in (
+                    "Only overdue jobs",
+                    "Checking west region",
+                    "Check west only",
+                    start["finding"],
+                )
+            )
+            assert seen == ["answer", "clarify"]
+            assert writes()[-1]["content"] == dict(
+                type="response", body="west queue checked\n\nOverdue jobs in west: 0"
+            )
+            assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
+            assert "PRIVATE_MODEL_TEXT" not in json.dumps(records)
+        finally:
+            await adapter.disconnect()
+        return
     assert not (await call("update", progress, sid="second")).get("accepted")
     assert (await call("update", progress)).get("accepted")
     assert (await call("update", progress)).get("accepted")

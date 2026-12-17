@@ -60,8 +60,9 @@ def can_connect(store: "PluginState") -> bool:
 def register(ctx: "PluginContext") -> None:
     if ctx.get_config("origins") is not None or ctx.get_config("issue") is None:
         from .work import register_work
+        from .steering import register as register_steering
 
-        register_work(ctx)
+        register_work(ctx, register_steering(ctx))
         return
 
     from gateway.session_context import bound_session_env

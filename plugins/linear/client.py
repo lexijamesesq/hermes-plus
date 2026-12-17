@@ -48,6 +48,7 @@ query CheckActivity($id: String!) {
       __typename
       ... on AgentActivityResponseContent { body }
       ... on AgentActivityThoughtContent { body }
+      ... on AgentActivityElicitationContent { body }
     }
   }
 }
@@ -275,6 +276,7 @@ class Linear:
         issue: str,
         body: str,
         final: bool,
+        asking: bool,
     ) -> bool:
         row = await self._request(
             token, CHECK_ACTIVITY, {"id": activity_id}, "agentActivity"
@@ -295,6 +297,8 @@ class Linear:
                 == (
                     "AgentActivityResponseContent"
                     if final
+                    else "AgentActivityElicitationContent"
+                    if asking
                     else "AgentActivityThoughtContent"
                 )
                 and row["content"]["body"] == body

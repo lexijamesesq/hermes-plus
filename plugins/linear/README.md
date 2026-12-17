@@ -30,7 +30,18 @@ plugins:
         operator: linear-human-uuid
         origins:
           slack: [authorized-user-id]
+platforms:
+  linearsessions:
+    enabled: true
+    typing_indicator: false
+platform_toolsets:
+  linearsessions: [linear-work]
 ```
+
+Set `LINEARSESSIONS_ALLOWED_USERS` to the same single human UUID as
+`operator`. The listener needs that exact grant. A question requires
+a connected listener. Keep the tools needed for the actual work available
+to the private turn through the deployment's tool policy.
 
 Grant only trusted IDs on each platform. A grant covers every accessible
 issue in the configured workspace. Keep private material out of tool inputs.
@@ -41,16 +52,34 @@ Hermes runs the work locally. The agent decides which issue-safe text to send.
    `completed` or `canceled`.
 2. Call `linear_session_update` with the issue, last accepted revision,
    progress and full revised plan when something meaningful changes.
-3. Verify the outcome in its source system. Call `linear_session_complete`
+3. When input is necessary, use `linear_session_ask` with the issue,
+   revision and question. Wait for the operator's answer. Skip this step
+   when the task needs no decision.
+4. Verify the outcome in its source system. Call `linear_session_complete`
    with the issue, revision, final plan, result and checkable evidence.
    Keep the last published steps in order. Finish or cancel every step and
    complete at least one. Publish changes to the steps in an update first.
 
-Stay in the original Hermes session. After a lost reply, retry the identical
-call to check recorded progress. An uncertain session creation requires
-reconciliation on the issue. Keep the profile state intact. A new instruction
-or Stop observed before publication blocks further updates. This path has
-no background listener, cancellation of running work or resume yet.
+### How direction reaches the agent
+
+The listener checks for authorized messages even without an open question.
+The first instruction transfers publication to a private conversation for
+that Linear session. Each new turn receives the finding, latest plan,
+previous questions, decisions and progress with the current revision.
+The listener groups messages received together in order. Only explicit
+issue tools can publish. The adapter refuses ordinary sends, so Hermes
+may log a delivery failure for private model output.
+
+Keep the profile private. It stores public updates and operator input locally
+while the issue is active. Completion drops that working history from plugin
+state. Hermes retains its own conversation history.
+
+After a lost tool response, retry the identical call to check recorded
+progress. Uncertain creation requires reconciliation on the issue. A reply
+received while Hermes is offline can start a turn after a clean restart.
+A crash during delivery can leave an unresolved instruction. Check the
+gateway and original work before retrying. Linear Stop blocks further
+publication when observed. It cannot yet interrupt running work or resume it.
 
 ## Legacy scheduled fixture
 
