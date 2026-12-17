@@ -15,8 +15,9 @@ The [Linear guide](plugins/linear/README.md) covers the offline checks and
 current limits. The agent can ask for input or finish independently.
 The designated operator can redirect the same issue and clarify an earlier
 answer. The plugin carries the finding and decisions into private Hermes
-turns. Interruption from Linear, explicit resume and unattended recovery
-still need work.
+turns. Stop requests an interruption in that private conversation. The
+operator can send Resume to continue. Recovery from interrupted actions
+and service outages remains experimental.
 
 ## Try the consumer path
 

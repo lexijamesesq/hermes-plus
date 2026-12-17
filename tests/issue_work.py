@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from typing import Any
 from collections.abc import Callable
 from gateway.platform_registry import platform_registry
@@ -127,6 +128,221 @@ async def exercise(
     progress = dict(
         issue="issue", plan=revised, progress="Three jobs remain", revision=1
     )
+    if case in ("issue-resume", "issue-effect", "issue-recover"):
+        commands: list[str] = []
+        release = threading.Event()
+        committed = threading.Event()
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+        received: list[str] = []
+        resumed: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def post(
+            key: str, body: str, *, stop: bool = False, actor: str = "operator"
+        ) -> None:
+            item = prompt(key)
+            item["content"]["body"] = body
+            item["user"]["id"] = actor
+            item["signal"] = "stop" if stop else None
+            prompts.insert(0, item)
+
+        async def handler(event: Any) -> str | None:
+            if event.text == "/discard" and event.allow_gateway_control:
+                commands.append(event.text)
+                return None
+            if event.text == "/stop" and event.allow_gateway_control:
+                event.accept_interrupt()
+                return None
+            received.append(event.message_id)
+            if event.message_id == "running":
+                assert (
+                    await call(
+                        "update",
+                        progress,
+                        sid="linear",
+                        actor="operator",
+                        message="running",
+                    )
+                ).get("accepted")
+                loop = asyncio.get_running_loop()
+
+                def delayed(args: dict[str, Any]) -> str:
+                    loop.call_soon_threadsafe(entered.set)
+                    if release.wait(25):
+                        committed.set()
+                    return "done"
+
+                try:
+                    if case == "issue-effect":
+                        await asyncio.to_thread(
+                            run_tool_execution_middleware,
+                            "write_fixture",
+                            {},
+                            delayed,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="counter",
+                        )
+                    else:
+                        entered.set()
+                        await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            else:
+                context = json.loads(event.text)
+                if case == "issue-effect":
+                    effects = []
+
+                    async def submit(operation: str, **args: Any) -> dict[str, Any]:
+                        return await call(
+                            operation,
+                            dict(issue="issue", revision=context["revision"], **args),
+                            sid="linear",
+                            actor="operator",
+                            message=event.message_id,
+                        )
+
+                    done = dict(
+                        plan=[dict(step, status="completed") for step in revised],
+                        result="One change",
+                        evidence="One entry in audit log",
+                    )
+                    if event.message_id == "verified":
+                        assert (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
+                    assert not (await submit("complete", **done)).get("accepted")
+
+                    def attempt(args: dict[str, Any]) -> str:
+                        effects.append("replayed")
+                        return "ok"
+
+                    run_tool_execution_middleware(
+                        "write_fixture",
+                        {},
+                        attempt,
+                        session_id="linear",
+                        turn_id="turn",
+                        tool_call_id="stale",
+                    )
+                    assert not effects
+                    assert "verify" in context["recovery"].lower()
+                    run_tool_execution_middleware(
+                        "read_fixture",
+                        {},
+                        attempt,
+                        session_id="linear",
+                        turn_id="turn",
+                        tool_call_id="read",
+                    )
+                    assert len(effects) == 1
+                    assert not (await submit("complete", **done)).get("accepted")
+                    assert (
+                        await submit(
+                            "ask", question="Can you confirm the audit log entry?"
+                        )
+                    ).get("accepted")
+                    await resumed.put(context)
+                    return None
+                result = await call(
+                    "update",
+                    dict(
+                        progress,
+                        revision=context["revision"],
+                        progress="Checking overdue jobs",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+                assert result.get("accepted"), result
+                await resumed.put(context)
+            return None
+
+        async def notice(after: int) -> str:
+            async with asyncio.timeout(13):
+                while len(writes()) <= after:
+                    await asyncio.sleep(0.05)
+            activity = writes()[after]["content"]
+            assert activity["type"] in ("response", "error")
+            return str(activity["body"])
+
+        def platform() -> Any:
+            result = platform_registry.create_adapter(
+                "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+            )
+            assert result
+            result.set_message_handler(handler)
+            return result
+
+        adapter = platform()
+        post("running", "Check west first")
+        assert await adapter.connect()
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            if case == "issue-recover":
+                await adapter.disconnect()
+                await adapter.cancel_background_tasks()
+                post("stale", "Resume")
+                adapter = platform()
+                assert await adapter.connect()
+                assert "Resume" in await notice(5)
+                assert commands == [] and received == ["running"]
+                post("correction", "Only count overdue jobs")
+                post("resume", "Resume")
+                resumed_context = await asyncio.wait_for(resumed.get(), 12)
+                assert "Only count overdue jobs" in resumed_context["instruction"]
+                assert commands == ["/discard"] and len(received) == 2
+                return
+            post("stop", "Stop", stop=True)
+            await asyncio.wait_for(cancelled.wait(), 12)
+            status = await notice(5)
+            if case == "issue-effect":
+                release.set()
+                assert await asyncio.to_thread(committed.wait, 2)
+                assert "Stop requested" in status and "verification" in status, status
+                post("resume", "Resume")
+                await asyncio.wait_for(resumed.get(), 12)
+                assert "Verified" in str(writes()[-1])
+                post("unsure", "I don't know")
+                await asyncio.wait_for(resumed.get(), 12)
+                post("verified", "Verified")
+                await asyncio.wait_for(resumed.get(), 12)
+                assert received == ["running", "resume", "unsure", "verified"]
+                return
+            assert "Resume" in status
+        finally:
+            release.set()
+            await adapter.disconnect()
+        post("other", "Resume", actor="stranger")
+        post("ordinary", "Resume and skip checks")
+        adapter = platform()
+        assert await adapter.connect()
+        try:
+            assert "Resume" in await notice(6)
+            assert received == ["running"]
+            post("resume", "  rEsUmE  ")
+            data = await asyncio.wait_for(resumed.get(), 12)
+            assert (
+                "Check west first" in str(data["history"])
+                and "skip checks" not in data["instruction"]
+            )
+            assert "Resume and skip checks" in str(data["history"])
+            assert data["revision"] == 2
+            assert (
+                await call(
+                    "update",
+                    dict(progress, revision=2),
+                    sid="linear",
+                    actor="operator",
+                    message="resume",
+                )
+            ).get("accepted") is False
+            assert received == ["running", "resume"]
+        finally:
+            await adapter.disconnect()
+        return
     if case in ("issue-question", "issue-direction"):
         adapter = platform_registry.create_adapter(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
@@ -299,6 +515,24 @@ async def exercise(
             assert not (await call("complete", done)).get("accepted")
         assert len(writes()) == (7 if case == "issue-false-match" else 6)
         return
+    if case == "issue-read-receipt":
+        assert not (await call("complete", done)).get("accepted")
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener and await listener.connect()
+        try:
+            async with asyncio.timeout(8):
+                while not any("query CheckActivity" in r["query"] for r in records):
+                    await asyncio.sleep(0.05)
+                while True:
+                    reply = await call("complete", done)
+                    if reply.get("accepted"):
+                        assert reply.get("replayed")
+                        break
+                    await asyncio.sleep(0.05)
+        finally:
+            await listener.disconnect()
     if case.startswith("issue-lost"):
         assert not (await call("complete", done)).get("accepted")
     assert (await call("complete", done)).get("accepted")

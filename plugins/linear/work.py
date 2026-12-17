@@ -8,7 +8,7 @@ from collections.abc import Callable
 from uuid import uuid4
 from threading import Event, Lock
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -135,6 +135,30 @@ def reject(reason: str) -> str:
     return json.dumps({"accepted": False, "error": reason})
 
 
+def confirm(saved: dict[str, Any], change: Change) -> None:
+    """Advance exactly once after a positive provider receipt."""
+    stamp = digest(vars(change))
+    if (
+        saved["stamp"] != stamp
+        or saved["revision"] != change.revision
+        or saved["issue"] != change.issue
+    ):
+        raise ProtocolError("Mismatched pending change")
+    saved.pop("pending", None)
+    if not change.asking:
+        saved["checklist"] = digest([content for content, _ in change.steps])
+        saved["plan"] = [{"content": c, "status": s} for c, s in change.steps]
+    if change.final:
+        for key in ("history", "plan", "title", "seen"):
+            saved.pop(key, None)
+    elif not change.title:
+        kind = "question" if change.asking else "progress"
+        saved["history"].append({kind: change.body})
+    saved["accepted_stamp"] = stamp
+    saved["revision"] = change.revision + 1
+    saved["phase"] = "done" if change.final else "waiting" if change.asking else "open"
+
+
 async def submit(
     ctx: "PluginContext", owner: str, change: Change, active: Callable[[], bool]
 ) -> str:
@@ -146,6 +170,14 @@ async def submit(
     from .steering import admission, outstanding
 
     mark = admission.get()
+    if mark and mark.review and change.asking:
+        change = replace(
+            change,
+            body=change.body
+            + "\n\nCheck the change at its source. Only after it has settled and you know the result, send Verified by itself to release the restriction. Describe any corrections first.",
+        )
+    if mark and mark.review and change.final:
+        return reject("Ask for confirmation of the interrupted effect first")
     if mark and (mark.issue != change.issue or not mark.live):
         return reject("Different issue")
     store = ctx.state
@@ -273,6 +305,7 @@ async def submit(
                 if not await allow_write():
                     return reject("Review Linear input or changed access")
                 saved["activity"] = str(uuid4())
+                saved["pending"] = vars(change)
                 checkpoint("publishing")
                 await api.publish(
                     token,
@@ -285,20 +318,8 @@ async def submit(
                     change.body,
                     activity_id=saved["activity"],
                 )
-            if not change.asking:
-                saved["checklist"] = checklist
-                saved["plan"] = [{"content": c, "status": s} for c, s in change.steps]
-            if change.final:
-                for key_to_clear in ("history", "plan", "title", "seen"):
-                    saved.pop(key_to_clear, None)
-            elif not change.title:
-                kind = "question" if change.asking else "progress"
-                saved["history"].append({kind: change.body})
-            saved["accepted_stamp"] = stamp
-            saved["revision"] = change.revision + 1
-            checkpoint(
-                "done" if change.final else "waiting" if change.asking else "open"
-            )
+            confirm(saved, change)
+            store.set(key, saved)
             return json.dumps({"accepted": True, "revision": saved["revision"]})
 
 
@@ -348,8 +369,39 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         turn_id: str = "",
         **_: Any,
     ) -> Any:
-        if not tool_call_id or not tool_name.startswith("linear_session_"):
+        from .steering import admission, begin_effect
+
+        mark = admission.get()
+        from gateway.session_context import get_session_env
+        from . import PLATFORM
+
+        with guard:
+            key = turns.get(session_id, ("", ""))[1]
+        private = (
+            get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM
+            or f":{PLATFORM}:" in key
+        )
+        if private and not mark:
+            return reject("Missing Linear authorization")
+        if mark and (not mark.live or not mark.started):
+            return reject("Linear issue stopped")
+        if tool_name not in {
+            "linear_session_start",
+            "linear_session_update",
+            "linear_session_complete",
+            "linear_session_ask",
+        }:
+            if mark:
+                allowed = ctx.get_config("verification_tools")
+                if isinstance(allowed, list) and tool_name in allowed:
+                    return next_call()
+                if mark.review:
+                    return reject("Only configured read-only checks are available")
+                if not begin_effect(ctx, mark):
+                    return reject("Issue work is paused")
             return next_call()
+        if not tool_call_id:
+            return reject("Use a current Hermes tool call")
         ended = Event()
 
         def current() -> bool:

@@ -69,6 +69,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             "workspace": "workspace",
             "app": "app",
             "operator": "operator",
+            "verification_tools": ["read_fixture"],
             "origins": {"slack": ["owner"]},
         }
     if case == "issue-no-grants":
@@ -233,7 +234,7 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
             if (
-                case in ("issue-lost-result", "issue-false-match")
+                case in ("issue-lost-result", "issue-read-receipt", "issue-false-match")
                 and body["variables"]["input"]["content"]["type"] == "response"
             ):
                 return web.Response(status=503)
@@ -1585,6 +1586,9 @@ if __name__ == "__main__":
     cases = (
         "issue-work",
         "issue-direction",
+        "issue-resume",
+        "issue-effect",
+        "issue-recover",
         "issue-question",
         "issue-no-grants",
         "issue-read-outage",
@@ -1593,6 +1597,7 @@ if __name__ == "__main__":
         "issue-lost-start",
         "issue-lost-checklist",
         "issue-lost-result",
+        "issue-read-receipt",
         "issue-false-match",
         "issue-denied",
         "expired-request",

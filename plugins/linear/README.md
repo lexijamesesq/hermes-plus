@@ -74,12 +74,37 @@ Keep the profile private. It stores public updates and operator input locally
 while the issue is active. Completion drops that working history from plugin
 state. Hermes retains its own conversation history.
 
+### Stop and recovery
+
+When the listener sees Stop it blocks publication and requests interruption
+of the private issue turn. It leaves the original chat alone. A tool may
+still finish an action after interruption. Check the source before you
+repeat an action. Notes sent while paused stay with the issue. Only the
+designated operator can continue by sending `Resume` alone.
+
+If an outside change may have started, Resume opens a verification turn.
+The deployment can list trusted, narrowly scoped read tools under
+`verification_tools` in plugin settings. The default list is empty.
+Keep shells, delegation, generic requests and code execution off this
+list. The tool middleware limits the turn to these reads and issue
+reports. It blocks completion and asks the agent to report what remains
+uncertain. After the agent asks, send corrections first. Send `Verified`
+alone only when you have established the outcome at its source and it is
+safe to continue. This releases the restriction.
+
 After a lost tool response, retry the identical call to check recorded
-progress. Uncertain creation requires reconciliation on the issue. A reply
-received while Hermes is offline can start a turn after a clean restart.
-A crash during delivery can leave an unresolved instruction. Check the
-gateway and original work before retrying. Linear Stop blocks further
-publication when observed. It cannot yet interrupt running work or resume it.
+progress. The listener checks pending activity against Linear before
+continuing. A reply received while Hermes is offline can start a turn
+after a clean restart. If Hermes lost a turn, review its notice and any
+pending actions. A fresh `Resume` then authorizes the plugin to discard
+that lost turn in the dedicated conversation and deliver held instructions.
+Hermes can release queued messages during discard. Keep this conversation
+exclusive to the plugin.
+
+Use an isolated test profile. The middleware covers calls routed through
+it. It cannot contain arbitrary host code. Uncertain session creation,
+unconfirmed notices and prolonged service outages may require manual
+inspection of the issue and gateway.
 
 ## Legacy scheduled fixture
 
