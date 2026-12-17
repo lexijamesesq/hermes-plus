@@ -1594,6 +1594,8 @@ if __name__ == "__main__":
         "issue-work",
         "issue-direction",
         "issue-resume",
+        "issue-origin-stop",
+        "issue-origin-control",
         "issue-effect",
         "issue-gateway-restart",
         "issue-approval",

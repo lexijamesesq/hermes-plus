@@ -43,7 +43,7 @@ Set `LINEARSESSIONS_ALLOWED_USERS` to the same single human UUID as
 a connected listener. Keep the tools needed for the actual work available
 to the private turn through the deployment's tool policy. Grant tools
 that finish with the turn. Exclude detached jobs and arbitrary execution.
-Private issue turns reject `delegate_task` because Hermes can run the
+Issue turns reject `delegate_task` because Hermes can run the
 child independently after the parent turn ends.
 
 Grant only trusted IDs on each platform. A grant covers every accessible
@@ -79,8 +79,10 @@ state. Hermes retains its own conversation history.
 
 ### Stop and recovery
 
-When the listener sees Stop it blocks publication and requests interruption
-of the private issue turn. It leaves the original chat alone. A tool may
+When the listener sees Stop, the plugin blocks further issue publications
+and ordinary tool calls in the turn that picked up the issue. The plugin
+also requests interruption of any private issue turn. It leaves later turns
+in the original chat alone. A tool may
 still finish an action after interruption. Check the source before you
 repeat an action. Notes sent while paused stay with the issue. Only the
 designated operator can continue by sending `Resume` alone.

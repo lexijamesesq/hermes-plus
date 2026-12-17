@@ -30,7 +30,7 @@ package:
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
-	set -e; for scenario in issue-work issue-question issue-direction issue-resume issue-effect issue-gateway-restart issue-approval issue-recover issue-read-receipt issue-lost-result gateway lost-completion-chain notice-offline notice-retry; do \
+	set -e; for scenario in issue-work issue-question issue-direction issue-resume issue-origin-stop issue-origin-control issue-effect issue-gateway-restart issue-approval issue-recover issue-read-receipt issue-lost-result gateway lost-completion-chain notice-offline notice-retry; do \
 		echo "Testing packaged plugin: $$scenario"; \
 		$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \

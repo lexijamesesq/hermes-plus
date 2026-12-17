@@ -33,6 +33,7 @@ async def exercise(
         live: bool = True,
         ended: bool = False,
         stopped: bool = False,
+        during_turn: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         def dispatch() -> dict[str, Any]:
             tokens = set_session_vars(
@@ -69,6 +70,8 @@ async def exercise(
                 )
                 value = json.loads(raw) if isinstance(raw, str) else raw
                 assert isinstance(value, dict)
+                if during_turn and value.get("accepted"):
+                    during_turn()
                 return value
             finally:
                 invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
@@ -99,6 +102,57 @@ async def exercise(
     assert not (await call("start", start, ended=True)).get("accepted")
     assert not (await call("start", start, stopped=True)).get("accepted")
     assert not records
+    if case in ("issue-origin-stop", "issue-origin-control"):
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener and await listener.connect()
+        changes: list[str] = []
+        changed = asyncio.Event()
+        proceed = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def change(args: dict[str, Any]) -> str:
+            changes.append(args["when"])
+            return "ok"
+
+        def origin_work() -> None:
+            for when in ("before", "after"):
+                run_tool_execution_middleware(
+                    "write_fixture",
+                    {"when": when},
+                    change,
+                    session_id="first",
+                    turn_id="turn",
+                    tool_call_id=when,
+                )
+                if when == "before":
+                    loop.call_soon_threadsafe(changed.set)
+                    assert proceed.wait(20)
+
+        task = asyncio.create_task(call("start", start, during_turn=origin_work))
+        try:
+            async with asyncio.timeout(15):
+                await changed.wait()
+                assert changes == ["before"]
+                if case == "issue-origin-stop":
+                    stop = prompt("stop")
+                    stop["signal"] = "stop"
+                    prompts.insert(0, stop)
+                    while len(writes()) == 3:
+                        await asyncio.sleep(0.05)
+                    body = writes()[3]["content"]["body"]
+                    assert "Resume" in body and "verification" in body
+            proceed.set()
+            assert (await task).get("accepted")
+            assert changes == (
+                ["before"] if case == "issue-origin-stop" else ["before", "after"]
+            ), "The pickup turn changed the source after Stop"
+            return
+        finally:
+            proceed.set()
+            await listener.disconnect()
+
     result = await call("start", start)
     if case == "issue-no-grants":
         assert not result.get("accepted") and not records

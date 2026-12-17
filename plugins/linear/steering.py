@@ -19,7 +19,7 @@ from gateway.platforms.event import MessageEvent
 
 from . import PLATFORM, can_connect
 from .client import Linear, Prompt, ProtocolError
-from .work import Change, confirm, digest, text
+from .work import Change, Pickup, confirm, digest, text
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -85,26 +85,32 @@ def admit_turn(ctx: "PluginContext") -> None:
             mark.started = True
 
 
-def authorize_tool(ctx: "PluginContext", mark: Admission, tool_name: str) -> bool:
+def authorize_tool(
+    ctx: "PluginContext", mark: Admission | Pickup, tool_name: str
+) -> bool:
     """Record uncertainty before dispatch, even if the worker outlives Hermes."""
-    if not mark.live or not mark.started:
+    private = mark if isinstance(mark, Admission) else None
+    if private and (not private.live or not private.started):
         return False
     key = "issue:" + digest(mark.issue)
     store = ctx.state
     allowed = ctx.get_config("verification_tools")
     read_only = isinstance(allowed, list) and tool_name in allowed
-    if mark.review and not read_only:
+    if private and private.review and not read_only:
         return False
     with (store.data_dir / key).open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         saved = store.get(key)
         if (
-            not mark.live
-            or not isinstance(saved, dict)
+            not isinstance(saved, dict)
             or saved.get("issue") != mark.issue
-            or saved.get("session") != mark.session
             or saved.get("origin") != mark.owner
-            or saved.get("running") != mark.message
+            or (
+                private
+                and (not private.live or saved.get("session") != private.session)
+            )
+            or saved.get("message") != (private.message if private else None)
+            or saved.get("running") != (private.message if private else None)
             or saved.get("phase") != "open"
         ):
             return False
@@ -500,6 +506,11 @@ class Steering(BasePlatformAdapter):
                 saved["seen"].extend(digest([p.id, p.body]) for p in replies[:resume])
                 replies = replies[resume:]
             self.check_grant(token)
+            # Claiming an issue revokes the pickup turn under the same lock
+            # used to authorize tools. Account for its outstanding actions.
+            if not saved.get("message") and saved.get("effect"):
+                saved.update(review=True, uncertain=True)
+                saved.pop("effect")
             context = reserve(saved, replies, bool(lost))
             store.set(key, saved)
         await self.dispatch(saved, operator, context)
@@ -530,9 +541,11 @@ class Steering(BasePlatformAdapter):
         if not lost:
             saved.pop("running", None)
         if saved.get("uncertain"):
-            status = "Stop requested. " + UNCERTAIN
+            status = (
+                "Stop requested. Further issue tool calls are blocked. " + UNCERTAIN
+            )
         else:
-            status = "Issue publication paused. " + guidance
+            status = "Further issue tool calls are blocked. " + guidance
         if lost:
             saved["held"] = [digest([p.id, p.body]) for p in replies[1:]]
             status = "Stop recorded. " + (

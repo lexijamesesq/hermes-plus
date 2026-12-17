@@ -159,8 +159,26 @@ def confirm(saved: dict[str, Any], change: Change) -> None:
     saved["phase"] = "done" if change.final else "waiting" if change.asking else "open"
 
 
+@dataclass(frozen=True)
+class Pickup:
+    issue: str
+    owner: str
+
+
+@dataclass
+class Turn:
+    id: str
+    key: str
+    pickup: Pickup | None = None
+    stopped: bool = False
+
+
 async def submit(
-    ctx: "PluginContext", owner: str, change: Change, active: Callable[[], bool]
+    ctx: "PluginContext",
+    owner: str,
+    change: Change,
+    active: Callable[[], bool],
+    bind: Callable[[Pickup], bool],
 ) -> str:
     from agent.secret_scope import serves_routed_profile
     from gateway.platforms._shared import get_scoped_secret
@@ -214,6 +232,8 @@ async def submit(
             mark.message if mark else None
         ):
             return reject("Continue in the authorized Linear turn")
+        if not mark and not bind(Pickup(change.issue, owner)):
+            return reject("Continue the current issue in this turn")
         phase = saved.get("phase")
         if (
             phase in ("open", "done", "waiting")
@@ -327,7 +347,7 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
     from gateway.session_context import get_session_env
 
     # Only retain live turn identifiers. A tool can outlive its caller.
-    turns: dict[str, tuple[str, str]] = {}
+    turns: dict[str, Turn] = {}
     guard = Lock()
 
     def begin(session_id: str, turn_id: str, **_: Any) -> None:
@@ -336,18 +356,21 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
 
             admit_turn(ctx)
             with guard:
-                turns[session_id] = (turn_id, get_session_env("HERMES_SESSION_KEY"))
+                if session_id not in turns or turns[session_id].id != turn_id:
+                    turns[session_id] = Turn(
+                        turn_id, get_session_env("HERMES_SESSION_KEY")
+                    )
 
     def finish(session_id: str, turn_id: str, **_: Any) -> None:
         with guard:
-            if session_id in turns and turns[session_id][0] == turn_id:
+            if session_id in turns and turns[session_id].id == turn_id:
                 del turns[session_id]
 
     def interrupt(session_key: str, **_: Any) -> None:
         with guard:
-            for sid, (_turn_id, key) in list(turns.items()):
-                if key == session_key:
-                    del turns[sid]
+            for turn in turns.values():
+                if turn.key == session_key:
+                    turn.stopped = True
 
     ctx.register_hook("pre_llm_call", begin)
     ctx.register_hook("post_llm_call", finish)
@@ -356,9 +379,9 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
 
     # A copied session context alone outlives its turn. Only a matching
     # invocation from Hermes can consume this one-use authorization.
-    invocation: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
-        "linear_call", default=None
-    )
+    invocation: ContextVar[
+        tuple[str, Callable[[], bool], Callable[[Pickup], bool]] | None
+    ] = ContextVar("linear_call", default=None)
 
     def execute(
         tool_name: str,
@@ -385,7 +408,11 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         try:
             mark = admission.get()
             with guard:
-                key = turns.get(session_id, ("", ""))[1]
+                turn = turns.get(session_id)
+                key = turn.key if turn else ""
+                pickup = turn.pickup if turn else None
+                if pickup and turn and (turn.stopped or turn.id != turn_id):
+                    return reject("Linear issue stopped")
             private = (
                 get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM
                 or f":{PLATFORM}:" in key
@@ -394,15 +421,16 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                 return reject("Missing Linear authorization")
             if mark and (not mark.live or not mark.started):
                 return reject("Linear issue stopped")
-            if mark and not issue_tool:
+            work = mark or pickup
+            if work and not issue_tool:
                 if tool_name == "delegate_task":
                     return reject(
                         "Keep this issue in the current turn. Delegation can outlive Stop."
                     )
-                if not authorize_tool(ctx, mark, tool_name):
+                if not authorize_tool(ctx, work, tool_name):
                     return reject(
                         "Only configured read-only checks are available"
-                        if mark.review
+                        if mark and mark.review
                         else "Issue work is paused"
                     )
         except Exception:
@@ -417,11 +445,26 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
             with guard:
                 return (
                     not ended.is_set()
-                    and session_id in turns
-                    and turns[session_id][0] == turn_id
+                    and turn is not None
+                    and not turn.stopped
+                    and turn.id == turn_id
+                    and turns.get(session_id) is turn
                 )
 
-        token = invocation.set((digest([session_id, tool_name, args]), current))
+        def bind(issue: Pickup) -> bool:
+            with guard:
+                if (
+                    not turn
+                    or turn.stopped
+                    or turns.get(session_id) is not turn
+                    or ended.is_set()
+                ):
+                    return False
+                if turn.pickup is None:
+                    turn.pickup = issue
+                return turn.pickup == issue
+
+        token = invocation.set((digest([session_id, tool_name, args]), current, bind))
         try:
             return next_call()
         finally:
@@ -454,6 +497,7 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                         and (not change.asking or listening.is_set())
                         and origin(ctx, session_id) == owner
                     ),
+                    permit[2],
                 )
             except (ValueError, KeyError, TypeError):
                 return reject("Check the current turn, grants and work fields")
