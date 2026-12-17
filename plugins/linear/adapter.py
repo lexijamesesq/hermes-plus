@@ -802,6 +802,8 @@ class Sessions(BasePlatformAdapter):
         # record for read-only reconciliation, never turn it into a new hold.
         self._admitted = None
         await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
+        if not await asyncio.to_thread(ledger.settled, key):
+            raise BlockingIOError("Linear receipt settlement pending")
         try:
             self.store.set("run", dict(run, phase="done"))
         except STATE_ERRORS:

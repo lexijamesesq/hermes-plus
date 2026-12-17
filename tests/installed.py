@@ -178,6 +178,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "lost-result-backoff":
                     return web.Response(status=429, headers={"Retry-After": "300"})
                 return web.json_response({"errors": [{"message": "unknown outcome"}]})
+            if case == "settle-contention" and "Sample verified." in json.dumps(body):
+                import fcntl
+
+                fcntl.flock(activity_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                failed.append("busy")
             data = {"agentActivityCreate": {"success": True}}
         elif "query Readback" in query:
             if (
@@ -1183,7 +1188,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     save(key, value)
 
                 ledger_file = adapter.store.data_dir / "receipts.sqlite3"
-                if case == "settle-ledger":
+                if case == "settle-contention":
+                    (activity_file,) = (
+                        p
+                        for p in ledger_file.parent.glob("*.lock")
+                        if p.name != "session.lock" and len(p.stem) == 64
+                    )
+                    activity_lock = patches.enter_context(activity_file.open("ab"))
+                elif case == "settle-ledger":
                     with closing(sqlite3.connect(ledger_file)) as db:
                         db.execute(
                             "CREATE TRIGGER outage BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT,'PRIVATE_DISK'); END"
@@ -1196,6 +1208,12 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
 
                 async def recover_disk(delay: float) -> None:
                     if asyncio.current_task() is adapter.listener:
+                        if case == "settle-contention" and not activity_lock.closed:
+                            assert (
+                                failed
+                                and adapter.store.get("run")["phase"] == "finishing"
+                            )
+                            activity_lock.close()
                         if case == "settle-ledger" and not failed:
                             with closing(sqlite3.connect(ledger_file)) as db:
                                 db.execute("DROP TRIGGER outage")
@@ -1213,11 +1231,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     adapter.store.get("run")["phase"] == "done"
                     and not adapter.send_path_degraded
                 )
-                assert sum("query Readback" in r["query"] for r in records) == 1
                 with closing(sqlite3.connect(ledger_file)) as db:
                     assert db.execute("SELECT settled FROM receipts").fetchall() == [
                         (1,)
                     ]
+                assert sum("query Readback" in r["query"] for r in records) == 1
                 await adapter.disconnect()
                 await make().poll()
                 assert (
@@ -1576,6 +1594,7 @@ if __name__ == "__main__":
         "gateway-shutdown-corrupt",
         "settle-profile",
         "settle-ledger",
+        "settle-contention",
         "gateway-storage-final",
         "gateway-storage-refusal",
         "gateway-edit",
