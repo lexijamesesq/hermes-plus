@@ -262,7 +262,7 @@ def register_work(ctx: "PluginContext") -> None:
 
     def interrupt(session_key: str, **_: Any) -> None:
         with guard:
-            for sid, (_, key) in list(turns.items()):
+            for sid, (_turn_id, key) in list(turns.items()):
                 if key == session_key:
                     del turns[sid]
 
