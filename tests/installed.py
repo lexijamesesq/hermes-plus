@@ -1011,12 +1011,36 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     import time
 
                     base = time.time()
+                    monotonic = time.monotonic
+                    faults = []
+                    if case.endswith("storage"):
+                        persist = adapter.store.set
+
+                        def unavailable_timer(key: str, value: object) -> None:
+                            if key == "notice_after" and not faults:
+                                faults.append(key)
+                                raise OSError("PRIVATE_DISK")
+                            persist(key, value)
+
+                        patches.enter_context(
+                            patch.object(
+                                adapter.store, "set", side_effect=unavailable_timer
+                            )
+                        )
                     for offset in (0, 70, 140, 210, 450):
                         if case.endswith("restart"):
                             await adapter.disconnect()
                             adapter = make()
-                        with patch("time.time", return_value=base + offset):
+                        with (
+                            patch("time.time", return_value=base + offset),
+                            patch(
+                                "time.monotonic",
+                                side_effect=lambda offset=offset: monotonic() + offset,
+                            ),
+                        ):
                             await adapter.poll()
+                        if case.endswith("storage") and offset >= 140:
+                            assert faults
                         assert len(notices) == int(offset >= 140)
                         if offset == 210:
                             assert (
@@ -1293,6 +1317,7 @@ if __name__ == "__main__":
         "lost-result-limited",
         "lost-result-outage",
         "lost-result-outage-restart",
+        "lost-result-outage-storage",
         "lost-result-hold-expired",
         "lost-result-hold-drift",
         "lost-result-transient",

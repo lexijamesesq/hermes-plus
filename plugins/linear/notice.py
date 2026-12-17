@@ -60,17 +60,26 @@ def deliver(target: str, text: str) -> bool:
     )
 
 
+def notice_due(
+    store: "PluginState", guard: "Cancellation", *, retry_only: bool
+) -> bool:
+    """Use the same retry clock for settlement and delivery."""
+    if guard.retry_at:
+        return time.monotonic() >= guard.retry_at
+    until = store.get("notice_after")
+    if not isinstance(until, (float, int)):
+        return not retry_only
+    now = time.time()
+    return not now < until <= now + 300
+
+
 async def notify(
     store: "PluginState", target: str, phase: str, guard: "Cancellation"
 ) -> bool:
     """Called under the profile lock. One conversation per disposable profile."""
     if store.get("notice_sent") is True:
         return True
-    if time.monotonic() < guard.retry_at:
-        return False
-    now = time.time()
-    until = store.get("notice_after")
-    if isinstance(until, (float, int)) and now < until <= now + 300:
+    if not notice_due(store, guard, retry_only=False):
         return False
     reason = {
         "refused": "Linear access could not be restored. Check the app grant and credentials.",
@@ -86,7 +95,8 @@ async def notify(
         "Do not repeat an action whose outcome is unknown."
     )
     try:
-        store.set("notice_after", now + 300)
+        store.set("notice_after", time.time() + 300)
+        guard.retry_at = 0
     except (OSError, ValueError, RuntimeError):
         logging.getLogger(__name__).error(
             "Unable to save recovery retry time. Using local timer."

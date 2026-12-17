@@ -18,7 +18,7 @@ from gateway.session import build_session_key
 
 from . import PLATFORM, binding, can_connect
 from .client import AccessDenied, Linear, ProtocolError, Prompt, SessionClosed
-from .notice import deliver, notify
+from .notice import deliver, notice_due, notify
 from .state import Cancellation, Record, valid_record
 from .receipts import Receipts, Activity, Evidence
 
@@ -390,11 +390,9 @@ class Sessions(BasePlatformAdapter):
                 return False
             count = retries
             if count == 3:
-                due = self.store.get("notice_after")
                 if (
                     phase != "finishing"
-                    or not isinstance(due, (int, float))
-                    or now < due
+                    or not notice_due(self.store, self.cancellation, retry_only=True)
                     or now < next_check
                 ):
                     return False
