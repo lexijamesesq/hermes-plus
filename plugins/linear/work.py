@@ -462,7 +462,7 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         if not issue_tool:
             result = next_call()
             if mark and mark.mode == "verify" and receipt == "":
-                # The agent judges evidence. A read never grants write access.
+                # A read permits reporting. Publishing progress restores work.
                 try:
                     data = json.loads(result) if isinstance(result, str) else result
                     if (

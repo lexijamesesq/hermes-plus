@@ -105,7 +105,16 @@ reports. The agent receives the interrupted tool name, time and plan step.
 A configured lookup must return a JSON object with `success` set to true
 and no error to support completion. The agent must judge whether the
 source actually proves the result and provide evidence. A successful
-lookup alone cannot establish the outcome.
+lookup alone cannot establish the outcome. A text-only MCP result without
+that success field does not qualify.
+
+After a qualifying lookup, publishing a progress update restores ordinary
+tool access in the same turn. Use this only when the source confirms the
+change took effect and further steps remain. Include the evidence in the
+update. The plugin cannot judge the meaning of a tool result or prevent an
+agent from reporting the wrong conclusion. Choose trusted tools and agents
+accordingly. If the source is inconclusive or the change did not happen,
+ask before proceeding.
 
 When the evidence is inconclusive, the agent can ask in Linear. Choose
 whether the action finished with or without the change. Choose **Not sure**

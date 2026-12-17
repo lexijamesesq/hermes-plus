@@ -38,7 +38,9 @@ UNCERTAIN = (
 VERIFY = (
     "Verify the interrupted action at its source. It may already have taken effect. "
     "Only configured read-only checks and issue reports are available. "
-    "Check the source first if possible. If it proves all work finished, use linear_session_complete with evidence. Otherwise use linear_session_ask to report the finding and remaining uncertainty. "
+    "If the source proves the change took effect, publish evidence with linear_session_complete "
+    "or use linear_session_update with evidence to unlock the remaining steps. "
+    "Otherwise use linear_session_ask. A successful lookup alone proves nothing. "
     "Never repeat the action or infer success from the interruption."
 )
 PRIVATE = "Use the Linear issue tools. Ordinary messages stay private."
