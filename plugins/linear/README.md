@@ -41,7 +41,10 @@ platform_toolsets:
 Set `LINEARSESSIONS_ALLOWED_USERS` to the same single human UUID as
 `operator`. The listener needs that exact grant. A question requires
 a connected listener. Keep the tools needed for the actual work available
-to the private turn through the deployment's tool policy.
+to the private turn through the deployment's tool policy. Grant tools
+that finish with the turn. Exclude detached jobs and arbitrary execution.
+Private issue turns reject `delegate_task` because Hermes can run the
+child independently after the parent turn ends.
 
 Grant only trusted IDs on each platform. A grant covers every accessible
 issue in the configured workspace. Keep private material out of tool inputs.

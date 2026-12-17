@@ -392,6 +392,12 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
             "linear_session_ask",
         }:
             if mark:
+                # The gateway can detach delegated work from the parent turn.
+                # Stop covers only the dedicated conversation.
+                if tool_name == "delegate_task":
+                    return reject(
+                        "Keep this issue in the current turn. Delegation can outlive Stop."
+                    )
                 allowed = ctx.get_config("verification_tools")
                 if isinstance(allowed, list) and tool_name in allowed:
                     return next_call()

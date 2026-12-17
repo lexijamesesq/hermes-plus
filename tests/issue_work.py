@@ -186,6 +186,22 @@ async def exercise(
 
                 try:
                     if case == "issue-effect":
+                        dispatched: list[str] = []
+
+                        def spawn_child(args: dict[str, Any]) -> str:
+                            dispatched.append(args["goal"])
+                            return "dispatched"
+
+                        await asyncio.to_thread(
+                            run_tool_execution_middleware,
+                            "delegate_task",
+                            {"goal": "start a background change"},
+                            spawn_child,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="child",
+                        )
+                        assert not dispatched, "A child can outlive the issue turn"
                         await asyncio.to_thread(
                             run_tool_execution_middleware,
                             "write_fixture",
