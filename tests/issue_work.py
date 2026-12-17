@@ -70,7 +70,7 @@ async def exercise(
                 )
                 value = json.loads(raw) if isinstance(raw, str) else raw
                 assert isinstance(value, dict)
-                if during_turn and value.get("accepted"):
+                if during_turn:
                     during_turn()
                 return value
             finally:
@@ -245,11 +245,7 @@ async def exercise(
         )
         assert result == "pending"
 
-    result = await call(
-        "start", start, during_turn=check_queue if case == "issue-question" else None
-    )
     if case == "issue-ended-pickup":
-        assert not result.get("accepted") and len(writes()) == 2
         listener = platform_registry.create_adapter(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
         )
@@ -260,8 +256,27 @@ async def exercise(
             pickup_contexts.append(json.loads(event.text))
 
         listener.set_message_handler(continue_work)
-        assert await listener.connect()
+        held = threading.Event()
+        finish_pickup = threading.Event()
+
+        def hold_pickup() -> None:
+            held.set()
+            assert finish_pickup.wait(25)
+
+        pickup = asyncio.create_task(call("start", start, during_turn=hold_pickup))
         try:
+            assert await asyncio.to_thread(held.wait, 10)
+            before = len(records)
+            assert await listener.connect()
+            # Let the listener finish a full round with the turn still alive.
+            async with asyncio.timeout(15):
+                while sum("query Read(" in r["query"] for r in records[before:]) < 2:
+                    await asyncio.sleep(0.05)
+            assert len(writes()) == 2 and not pickup_contexts, (
+                "Interrupted a live pickup"
+            )
+            finish_pickup.set()
+            assert not (await pickup).get("accepted")
             async with asyncio.timeout(12):
                 while len(writes()) < 3:
                     await asyncio.sleep(0.05)
@@ -277,8 +292,12 @@ async def exercise(
             )
             assert len(writes()) == 3
         finally:
+            finish_pickup.set()
             await listener.disconnect()
         return
+    result = await call(
+        "start", start, during_turn=check_queue if case == "issue-question" else None
+    )
     if case.endswith("-input"):
         assert bool(result.get("accepted")) == (case != "issue-plan-input")
         if case == "issue-progress-input":
