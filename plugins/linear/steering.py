@@ -585,8 +585,15 @@ class Steering(BasePlatformAdapter):
         )
 
     async def on_processing_complete(self, event: MessageEvent, outcome: Any) -> None:
-        if id(event) in self.controls:
-            self.controls[id(event)].set()
+        if finished := self.controls.get(id(event)):
+            # Hermes still owns the session in this hook. A busy session may
+            # copy the next event, which cannot inherit its authorization.
+            worker = asyncio.current_task()
+            if worker is self.listener:
+                # Inline handling already waits for handle_message to return.
+                finished.set()
+            elif worker is not None:
+                worker.add_done_callback(lambda _: finished.set())
             return
         sid = event.source.chat_id
         mark = self.active.get(sid)

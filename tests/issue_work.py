@@ -328,11 +328,33 @@ async def exercise(
                 post("stale", "Resume")
                 adapter = platform()
                 assert await adapter.connect()
+                # Hermes still owns the conversation during command cleanup.
+                # Delivering into that busy window can replace the authorized event.
+                complete = adapter.on_processing_complete
+                handle = adapter.handle_message
+                draining = asyncio.Event()
+                overlap = []
+
+                async def slow_cleanup(event: Any, outcome: Any) -> None:
+                    await complete(event, outcome)
+                    if event.text == "/discard":
+                        draining.set()
+                        await asyncio.sleep(0.5)
+                        draining.clear()
+
+                async def observe(event: Any) -> None:
+                    if draining.is_set():
+                        overlap.append(event.message_id)
+                    await handle(event)
+
+                adapter.on_processing_complete = slow_cleanup
+                adapter.handle_message = observe
                 assert "Resume" in await notice(5)
                 assert commands == [] and received == ["running"]
                 post("correction", "Only count overdue jobs")
                 post("resume", "Resume")
                 resumed_context = await asyncio.wait_for(resumed.get(), 12)
+                assert not overlap, "Delivered into a busy recovery command"
                 assert "Only count overdue jobs" in resumed_context["instruction"]
                 assert commands == ["/discard"] and len(received) == 2
                 return
