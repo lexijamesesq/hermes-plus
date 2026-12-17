@@ -92,3 +92,13 @@ repos:
         types_or: [html]
         additional_dependencies: ["prettier@3.10.3"]
         stages: [pre-commit]
+
+  - repo: local
+    hooks:
+      - id: plugin-typecheck
+        name: Type-check the plugin and tests against pinned Hermes
+        entry: make typecheck
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        files: '^(plugins/|tests/|checks/|Makefile$|\.pre-commit-config\.yaml$|\.github/workflows/ci\.yml$)'

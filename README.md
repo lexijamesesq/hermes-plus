@@ -25,13 +25,14 @@ From a Git checkout, use Make and a Linux Docker engine. The first run fetches
 the pinned Hermes image. The test container runs offline without credentials.
 
 ```sh
-make consumer
+make consumer-smoke
 ```
 
 This builds `dist/linear.tar.gz` from **committed HEAD**, extracts it into a
-fresh profile and exercises the gateway with a simulated model and Linear
-server. Only the archive and test driver are mounted. The checks exercise the
-issue tools through Hermes middleware and restart the gateway during work. They use synthetic accounts and simulated Linear responses.
+fresh profile and uses the Hermes tools to start, update and complete an
+issue against a simulated Linear server. Only the archive and test driver
+are mounted. Run `make consumer` for the full archive suite, including
+gateway restarts during work.
 
 Use `make verify` to test changes in your working tree. See the
 [contributor guide](CONTRIBUTING.md), [architecture](ARCHITECTURE.md),
