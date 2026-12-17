@@ -107,7 +107,19 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ProtocolError) as caught:
             await self.client.start("token", "issue")
         self.assertEqual(caught.exception.retry_after, "9")
+        # The shared budget holds later calls for at least a minute.
+        with self.assertRaises(ProtocolError) as held:
+            await self.client.start("token", "issue")
+        self.assertEqual(held.exception.retry_after, "60")
         self.assertEqual(len(self.requests), 2)
+
+    async def test_long_retry_after_holds_the_shared_budget(self) -> None:
+        self.responses.append(web.Response(status=429, headers={"Retry-After": "300"}))
+        for _ in range(2):
+            with self.assertRaises(ProtocolError) as caught:
+                await self.client.start("token", "issue")
+        self.assertEqual(caught.exception.retry_delay(), 300)
+        self.assertEqual(len(self.requests), 1)
 
     async def test_limit_without_retry_after_uses_exhausted_budget_reset(self) -> None:
         self.responses.append(
