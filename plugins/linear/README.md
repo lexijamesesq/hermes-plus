@@ -111,9 +111,11 @@ When the evidence is inconclusive, the agent can ask in Linear. Choose
 whether the action finished with or without the change. Choose **Not sure**
 if it might still be running. Free text can clarify the question. Linear
 delivers choices as ordinary replies, so identical typed text has the
-same effect. A clear answer permits a report. The answering turn remains
-read-only outside Linear. Never take an answer as permission to repeat an
-action.
+same effect. After a confirmed change, report the result or publish progress before
+continuing. When the action finished without the change, the agent must
+ask before retrying. Only the separate **Retry the action** choice or its
+exact text alone authorizes that retry. An uncertain reply keeps the
+action blocked.
 
 If the gateway connects with unfinished pickup work and no private turn,
 it asks for direction on the issue once. No model runs until a reply.

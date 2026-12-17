@@ -49,7 +49,7 @@ class Change:
     body: str
     final: bool
     asking: bool = False
-    recovery: bool = False
+    recovery: str = ""
 
     @classmethod
     def parse(cls, operation: str, args: dict[str, Any]) -> "Change":
@@ -154,6 +154,9 @@ def confirm(saved: dict[str, Any], change: Change) -> None:
     if not change.asking:
         saved["checklist"] = digest([content for content, _ in change.steps])
         saved["plan"] = [{"content": c, "status": s} for c, s in change.steps]
+    if change.final or change.recovery == "resolved":
+        saved.pop("interrupted", None)
+        saved.pop("retry", None)
     if change.final:
         for key in ("history", "plan", "title", "seen"):
             saved.pop(key, None)
@@ -194,15 +197,21 @@ async def submit(
     from .steering import admission, outstanding
 
     mark = admission.get()
-    if mark and mark.review and change.asking:
-        change = replace(
-            change,
-            recovery=True,
-            body=change.body
-            + "\n\nWhich outcome can you confirm at the source? If still running, choose Not sure.",
-        )
-    if mark and mark.review and change.final and not mark.checked:
-        return reject("Check the source first or ask about the interrupted action")
+    if mark and mark.mode != "work":
+        if change.asking:
+            if mark.mode == "retry":
+                change = replace(change, recovery="retry")
+            elif mark.mode == "verify":
+                change = replace(
+                    change,
+                    recovery="outcome",
+                    body=change.body
+                    + "\n\nWhich outcome can you confirm at the source? If still running, choose Not sure.",
+                )
+        elif change.final and mark.mode != "report":
+            return reject("Check the source first or ask about the interrupted action")
+        elif not change.final and mark.mode == "report":
+            change = replace(change, recovery="resolved")
     if mark and (mark.issue != change.issue or not mark.live):
         return reject("Different issue")
     store = ctx.state
@@ -273,6 +282,7 @@ async def submit(
                 return reject("Credential changed during verification")
             if not mark:
                 saved["pickup"] = GATEWAY_RUN
+            saved["pending"] = vars(change)
             saved["stamp"] = stamp
             if phase == "new":
                 checkpoint("opening")
@@ -310,7 +320,7 @@ async def submit(
                     body=change.body,
                     final=change.final,
                     asking=change.asking,
-                    recovery=change.recovery,
+                    recovery=change.recovery in ("outcome", "retry"),
                 ):
                     return reject("Activity unconfirmed. Do not repeat it.")
             else:
@@ -335,7 +345,6 @@ async def submit(
                 if not await allow_write():
                     return reject("Review Linear input or changed access")
                 saved["activity"] = str(uuid4())
-                saved["pending"] = vars(change)
                 checkpoint("publishing")
                 await api.publish(
                     token,
@@ -347,10 +356,12 @@ async def submit(
                     else "thought",
                     change.body,
                     activity_id=saved["activity"],
-                    recovery=change.recovery,
+                    recovery=change.recovery if change.asking else "",
                 )
             confirm(saved, change)
             store.set(key, saved)
+            if mark and change.recovery == "resolved":
+                mark.mode = "work"
             return json.dumps({"accepted": True, "revision": saved["revision"]})
 
 
@@ -443,23 +454,23 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                 if receipt is None:
                     return reject(
                         "Only configured read-only checks are available"
-                        if mark and mark.review
+                        if mark and mark.mode != "work"
                         else "Issue work is paused"
                     )
         except Exception:
             return reject("Cannot verify issue work. Check the saved record.")
         if not issue_tool:
             result = next_call()
-            if mark and mark.review and receipt == "":
+            if mark and mark.mode == "verify" and receipt == "":
                 # The agent judges evidence. A read never grants write access.
-                mark.checked = False
                 try:
                     data = json.loads(result) if isinstance(result, str) else result
-                    mark.checked = bool(
+                    if (
                         isinstance(data, dict)
                         and not data.get("error")
                         and data.get("success") is True
-                    )
+                    ):
+                        mark.mode = "report"
                 except Exception:
                     # Never propagate after next_call: Hermes may retry middleware.
                     pass

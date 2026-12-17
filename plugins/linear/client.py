@@ -7,6 +7,7 @@ from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+RETRY = "Retry the action"
 OUTCOMES = ("It finished with the change", "It finished without the change", "Not sure")
 
 VERIFY = """
@@ -215,7 +216,7 @@ class Linear:
         body: str,
         *,
         activity_id: str | None = None,
-        recovery: bool = False,
+        recovery: str = "",
     ) -> None:
         if kind not in {"thought", "elicitation", "response", "error"}:
             raise ValueError("Unsupported public activity")
@@ -226,9 +227,10 @@ class Linear:
             "content": {"type": kind, "body": body},
         }
         if recovery:
+            choices = (RETRY, "Not sure") if recovery == "retry" else OUTCOMES
             activity["signal"] = "select"
             activity["signalMetadata"] = {
-                "options": [{"label": value, "value": value} for value in OUTCOMES]
+                "options": [{"label": value, "value": value} for value in choices]
             }
         if activity_id is not None:
             activity["id"] = activity_id

@@ -167,6 +167,49 @@ async def exercise(
     result = await call(
         "start", start, during_turn=check_queue if case == "issue-question" else None
     )
+    if case.endswith("-input"):
+        assert bool(result.get("accepted")) == (case != "issue-plan-input")
+        if case == "issue-progress-input":
+            assert not (
+                await call(
+                    "update",
+                    dict(
+                        issue="issue",
+                        revision=1,
+                        plan=initial,
+                        progress="Checking jobs",
+                    ),
+                )
+            ).get("accepted")
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+        contexts: list[dict[str, Any]] = []
+
+        async def receive(event: Any) -> None:
+            contexts.append(json.loads(event.text))
+
+        listener.set_message_handler(receive)
+        stop = prompt("stop")
+        stop["signal"] = "stop"
+        prompts.insert(0, stop)
+        before = len(writes())
+        assert await listener.connect()
+        try:
+            async with asyncio.timeout(14):
+                while len(writes()) == before:
+                    await asyncio.sleep(0.05)
+                assert "Resume" in writes()[-1]["content"]["body"]
+                release_prompt = prompt("resume")
+                release_prompt["content"]["body"] = "Resume"
+                prompts.insert(0, release_prompt)
+                while not contexts:
+                    await asyncio.sleep(0.05)
+                assert contexts[0]["revision"] >= 1 and contexts[0]["issue"] == "issue"
+        finally:
+            await listener.disconnect()
+        return
     if case == "issue-no-grants":
         assert not result.get("accepted") and not records
         return
@@ -211,6 +254,7 @@ async def exercise(
     if case in (
         "issue-resume",
         "issue-source",
+        "issue-retry",
         "issue-effect",
         "issue-recover",
         "issue-approval",
@@ -271,7 +315,7 @@ async def exercise(
                     return "done"
 
                 try:
-                    if case in ("issue-effect", "issue-source"):
+                    if case in ("issue-effect", "issue-source", "issue-retry"):
                         dispatched: list[str] = []
 
                         def spawn_child(args: dict[str, Any]) -> str:
@@ -331,7 +375,7 @@ async def exercise(
                     raise
             else:
                 context = json.loads(event.text)
-                if case in ("issue-effect", "issue-source"):
+                if case in ("issue-effect", "issue-source", "issue-retry"):
                     effects = []
 
                     async def submit(operation: str, **args: Any) -> dict[str, Any]:
@@ -372,6 +416,10 @@ async def exercise(
                         turn_id="turn",
                         tool_call_id="stale",
                     )
+                    if event.message_id == "go":
+                        assert len(effects) == 1
+                        await resumed.put(context)
+                        return None
                     assert not effects
                     if event.message_id == "confirmed":
                         assert (await submit("complete", **done)).get("accepted")
@@ -489,7 +537,7 @@ async def exercise(
             post("stop", "Stop", stop=True)
             await asyncio.wait_for(cancelled.wait(), 12)
             status = await notice(5)
-            if case in ("issue-effect", "issue-source"):
+            if case in ("issue-effect", "issue-source", "issue-retry"):
                 release.set()
                 assert await asyncio.to_thread(committed.wait, 2)
                 assert "Stop requested" in status and "verification" in status, status
@@ -516,6 +564,20 @@ async def exercise(
                     "It finished without the change",
                     "Not sure",
                 ]
+                if case == "issue-retry":
+                    for key, choice in (
+                        ("absent", "It finished without the change"),
+                        ("maybe", "Not sure"),
+                        ("go", "Retry the action"),
+                    ):
+                        post(key, choice)
+                        await asyncio.wait_for(resumed.get(), 12)
+                        if key != "go":
+                            assert (
+                                writes()[-1]["signalMetadata"]["options"][0]["value"]
+                                == "Retry the action"
+                            )
+                    return
                 post("unsure", "Verified")
                 await asyncio.wait_for(resumed.get(), 12)
                 post("unclear", "Not sure")

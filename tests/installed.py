@@ -70,6 +70,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             owner["id"] = "other"
         data: dict[str, object]
         if "query CheckActivity" in query:
+            if case == "issue-notice-input":
+                return web.json_response({"data": {"agentActivity": None}})
             if (
                 case == "issue-receipt-outage"
                 and sum(r["query"] == query for r in records) == 1
@@ -79,13 +81,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 row["variables"]["input"]
                 for row in reversed(records)
                 if "agentActivityCreate" in row["query"]
+                and row["variables"]["input"]["id"] == body["variables"]["id"]
             )
             data = {
                 "agentActivity": {
                     "id": receipt["id"],
                     "ephemeral": False,
                     "archivedAt": None,
-                    "signal": None,
+                    "signal": receipt.get("signal"),
                     "user": {"id": "app"},
                     "agentSession": {
                         "id": "chat",
@@ -93,7 +96,9 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                         "appUser": owner,
                     },
                     "content": {
-                        "__typename": "AgentActivityResponseContent",
+                        "__typename": "AgentActivity"
+                        + receipt["content"]["type"].capitalize()
+                        + "Content",
                         "body": "other result"
                         if case == "issue-false-match"
                         else receipt["content"]["body"],
@@ -139,6 +144,10 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
+            if case in ("issue-plan-input", "issue-progress-input"):
+                count = sum("agentSessionUpdate" in row["query"] for row in records)
+                if count == (1 if case == "issue-plan-input" else 2):
+                    return web.Response(status=503)
             if case == "issue-lost-checklist" and all(
                 step["status"] == "completed"
                 for step in body["variables"]["input"]["plan"]
@@ -151,6 +160,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 prompts.insert(0, prompt("new", case == "issue-stop"))
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
+            if (
+                case == "issue-notice-input"
+                and body["variables"]["input"]["content"]["type"] == "response"
+            ):
+                return web.Response(status=503)
             if (
                 case
                 in (
@@ -234,7 +248,11 @@ if __name__ == "__main__":
         "issue-origin-control",
         "issue-effect",
         "issue-source",
+        "issue-retry",
         "issue-gateway-restart",
+        "issue-plan-input",
+        "issue-progress-input",
+        "issue-notice-input",
         "issue-approval",
         "issue-recover",
         "issue-question",
