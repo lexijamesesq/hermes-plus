@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import logging
 import unicodedata
 from collections.abc import Callable
 from uuid import uuid4
@@ -392,11 +393,12 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         turn_id: str = "",
         **_: Any,
     ) -> Any:
-        from .steering import admission, authorize_tool
+        from .steering import admission, authorize_tool, tool_returned
 
         from gateway.session_context import get_session_env
         from . import PLATFORM
 
+        receipt = None
         issue_tool = tool_name in {
             "linear_session_start",
             "linear_session_update",
@@ -427,7 +429,8 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
                     return reject(
                         "Keep this issue in the current turn. Delegation can outlive Stop."
                     )
-                if not authorize_tool(ctx, work, tool_name):
+                receipt = authorize_tool(ctx, work, tool_name)
+                if receipt is None:
                     return reject(
                         "Only configured read-only checks are available"
                         if mark and mark.review
@@ -436,7 +439,17 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
         except Exception:
             return reject("Cannot verify issue work. Check the saved record.")
         if not issue_tool:
-            return next_call()
+            result = next_call()
+            if work and receipt:
+                try:
+                    tool_returned(ctx, work.issue, receipt)
+                except Exception:
+                    # Hermes retries a broken middleware callback. Never let a
+                    # failed receipt write repeat a call that already ran.
+                    logging.getLogger(__name__).error(
+                        "Could not record an issue tool return. Verify at source."
+                    )
+            return result
         if not tool_call_id:
             return reject("Use a current Hermes tool call")
         ended = Event()

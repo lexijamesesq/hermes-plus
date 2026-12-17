@@ -5,6 +5,7 @@ import fcntl
 import json
 import logging
 from uuid import uuid4
+from datetime import UTC, datetime
 from threading import Event
 from contextlib import suppress
 from contextvars import ContextVar
@@ -87,17 +88,17 @@ def admit_turn(ctx: "PluginContext") -> None:
 
 def authorize_tool(
     ctx: "PluginContext", mark: Admission | Pickup, tool_name: str
-) -> bool:
+) -> str | None:
     """Record uncertainty before dispatch, even if the worker outlives Hermes."""
     private = mark if isinstance(mark, Admission) else None
     if private and (not private.live or not private.started):
-        return False
+        return None
     key = "issue:" + digest(mark.issue)
     store = ctx.state
     allowed = ctx.get_config("verification_tools")
     read_only = isinstance(allowed, list) and tool_name in allowed
     if private and private.review and not read_only:
-        return False
+        return None
     with (store.data_dir / key).open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         saved = store.get(key)
@@ -113,11 +114,48 @@ def authorize_tool(
             or saved.get("running") != (private.message if private else None)
             or saved.get("phase") != "open"
         ):
-            return False
-        if not read_only:
-            saved["effect"] = True
-            store.set(key, saved)
-        return True
+            return None
+        if read_only:
+            return ""
+        pending = saved.setdefault("effect", {})
+        if not isinstance(pending, dict):
+            return None
+        call_id = str(uuid4())
+        pending[call_id] = dict(
+            tool=tool_name,
+            started=datetime.now(UTC).isoformat(),
+            step=next(
+                (s["content"] for s in saved["plan"] if s["status"] == "inProgress"),
+                None,
+            ),
+        )
+        store.set(key, saved)
+        return call_id
+
+
+def tool_returned(ctx: "PluginContext", issue: str, call_id: str) -> None:
+    """Retire only this call. Stop or handoff may already own its record."""
+    store = ctx.state
+    key = "issue:" + digest(issue)
+    with (store.data_dir / key).open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        saved = store.get(key)
+        pending = saved.get("effect") if isinstance(saved, dict) else None
+        if not isinstance(pending, dict) or call_id not in pending:
+            return
+        if saved.get("phase") == "stopped":
+            pending[call_id]["returned"] = datetime.now(UTC).isoformat()
+        else:
+            del pending[call_id]
+            if not pending:
+                del saved["effect"]
+        store.set(key, saved)
+
+
+def preserve_interruption(saved: dict[str, Any]) -> None:
+    interrupted = saved.pop("effect", None)
+    if interrupted:
+        saved["interrupted"] = interrupted
 
 
 def outstanding(saved: dict[str, Any], prompts: list[Prompt]) -> list[Prompt]:
@@ -151,6 +189,7 @@ def reserve(saved: dict[str, Any], replies: list[Prompt], lost: bool) -> str:
         ):
             saved.pop("review")
             saved.pop("uncertain", None)
+            saved.pop("interrupted", None)
             recovery["recovery"] = (
                 "The operator verified the outside action. Check the result before proceeding. Never repeat it based on this acknowledgement alone."
             )
@@ -336,7 +375,7 @@ class Steering(BasePlatformAdapter):
         await self.discard(sid, self.ctx.get_config("operator"), consent)
         if unsafe:
             saved["review"] = True
-            saved.pop("effect", None)
+            preserve_interruption(saved)
         # Completion of the command is not proof a new turn started. Keep
         # the reservation until the gateway admits the continuation.
         saved.pop("running", None)
@@ -438,6 +477,8 @@ class Steering(BasePlatformAdapter):
                     saved,
                     "Verification ended without a decision. The action remains blocked. Send Resume by itself to retry verification."
                     if reason == "verification"
+                    else UNCERTAIN
+                    if reason == "unsettled"
                     else "Hermes declined a command approval request because this conversation cannot handle approvals. "
                     + (
                         "Send Resume by itself for verification only. Check any earlier actions before choosing a different approach."
@@ -502,7 +543,7 @@ class Steering(BasePlatformAdapter):
                     return
                 if saved.get("uncertain"):
                     saved["review"] = True
-                    saved.pop("effect", None)
+                    preserve_interruption(saved)
                 saved["seen"].extend(digest([p.id, p.body]) for p in replies[:resume])
                 replies = replies[resume:]
             self.check_grant(token)
@@ -510,7 +551,7 @@ class Steering(BasePlatformAdapter):
             # used to authorize tools. Account for its outstanding actions.
             if not saved.get("message") and saved.get("effect"):
                 saved.update(review=True, uncertain=True)
-                saved.pop("effect")
+                preserve_interruption(saved)
             context = reserve(saved, replies, bool(lost))
             store.set(key, saved)
         await self.dispatch(saved, operator, context)
@@ -639,7 +680,10 @@ class Steering(BasePlatformAdapter):
                                 blocked="verification" if mark.review else "approval",
                             )
                         saved.pop("running")
-                        saved.pop("effect", None)
+                        if saved.get("effect") and saved["phase"] == "open":
+                            saved.update(
+                                phase="stopped", uncertain=True, blocked="unsettled"
+                            )
                         store.set(key, saved)
 
     async def _send_exec_approval_prompt(

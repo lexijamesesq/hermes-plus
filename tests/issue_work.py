@@ -142,7 +142,7 @@ async def exercise(
                     while len(writes()) == 3:
                         await asyncio.sleep(0.05)
                     body = writes()[3]["content"]["body"]
-                    assert "Resume" in body and "verification" in body
+                    assert "Resume" in body and "verification" not in body, body
             proceed.set()
             assert (await task).get("accepted")
             assert changes == (
@@ -153,7 +153,20 @@ async def exercise(
             proceed.set()
             await listener.disconnect()
 
-    result = await call("start", start)
+    def check_queue() -> None:
+        result = run_tool_execution_middleware(
+            "read_queue",
+            {},
+            lambda args: "pending",
+            session_id="first",
+            turn_id="turn",
+            tool_call_id="read",
+        )
+        assert result == "pending"
+
+    result = await call(
+        "start", start, during_turn=check_queue if case == "issue-question" else None
+    )
     if case == "issue-no-grants":
         assert not result.get("accepted") and not records
         return
@@ -602,6 +615,9 @@ async def exercise(
                 restoring = False
                 await adapter.handle_message(replay)
             body, response = await asyncio.wait_for(events.get(), 12)
+            assert "recovery" not in json.loads(body), (
+                "A finished queue read triggered verification"
+            )
             assert response.get("accepted"), response
             assert (
                 response["revision"] == revision + 1

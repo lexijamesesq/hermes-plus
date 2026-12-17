@@ -82,8 +82,11 @@ state. Hermes retains its own conversation history.
 When the listener sees Stop, the plugin blocks further issue publications
 and ordinary tool calls in the turn that picked up the issue. The plugin
 also requests interruption of any private issue turn. It leaves later turns
-in the original chat alone. A tool may
-still finish an action after interruption. Check the source before you
+in the original chat alone. While an ordinary tool is running the plugin
+stores the tool name, start time and current plan step locally. Each call
+has its own record so one return cannot clear another pending call.
+A tool may still finish an action after interruption. A return only tells
+Hermes that the call ended. It cannot establish the outcome at the source. Check the source before you
 repeat an action. Notes sent while paused stay with the issue. Only the
 designated operator can continue by sending `Resume` alone.
 
