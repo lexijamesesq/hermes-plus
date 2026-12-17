@@ -562,14 +562,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                             dict[str, Any], snapshot["platforms"]["linearsessions"]
                         )
 
+                    del os.environ["LINEAR_AGENT_TOKEN"]
                     for step, offset in enumerate((0, 310, 620)):
                         fresh = make()
                         with patch("time.time", return_value=base + offset):
                             assert await fresh.connect()
-                            if step:
-                                assert status()["state"] == "retrying", (
-                                    "Restart hid a pending notice"
-                                )
+                            assert status()["state"] == "retrying", (
+                                "Restart hid a pending notice"
+                            )
                             async with asyncio.timeout(4):
                                 while len(notices) <= step:
                                     await asyncio.sleep(0.01)
@@ -872,7 +872,48 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     prompts.insert(0, prompt("stop", True))
                 if case == "gateway-edit":
                     prompts[0]["content"]["body"] = "PRIVATE_EDIT"
-                if case == "gateway-unreadable":
+                if case == "gateway-fleeting":
+                    path = adapter.store.path
+                    saved = path.read_bytes()
+                    real_get = adapter.store.get
+                    injected = False
+
+                    def briefly_broken(key: str) -> Any:
+                        nonlocal injected
+                        if asyncio.current_task() is adapter.listener and not injected:
+                            injected = True
+                            path.write_text("PRIVATE_CORRUPTION")
+                            try:
+                                return real_get(key)
+                            finally:
+                                path.write_bytes(saved)
+                        return real_get(key)
+
+                    sleep = asyncio.sleep
+
+                    async def tick(delay: float) -> None:
+                        await sleep(
+                            0 if asyncio.current_task() is adapter.listener else delay
+                        )
+
+                    with (
+                        patch.object(adapter.store, "get", side_effect=briefly_broken),
+                        patch("asyncio.sleep", tick),
+                    ):
+                        assert await adapter.connect()
+                        assert adapter.listener
+                        await asyncio.wait_for(adapter.listener, timeout=5)
+                    assert injected and not adapter.has_fatal_error
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert not tool(
+                        "confirm",
+                        platform="linearsessions",
+                        chat_id="chat",
+                        user_id="operator",
+                        message_id="answer",
+                    )
+                    await make().poll()
+                elif case == "gateway-unreadable":
                     path = adapter.store.path
                     intact = path.read_bytes()
                     slept = asyncio.sleep
@@ -1452,6 +1493,7 @@ if __name__ == "__main__":
         "gateway-storage",
         "gateway-storage-read",
         "gateway-unreadable",
+        "gateway-fleeting",
         "gateway-storage-final",
         "gateway-storage-refusal",
         "gateway-edit",

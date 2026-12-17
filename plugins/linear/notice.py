@@ -9,6 +9,8 @@ import subprocess
 import time
 from typing import TYPE_CHECKING
 
+from .state import read_state
+
 
 log = logging.getLogger(__name__)
 
@@ -75,7 +77,7 @@ def notice_due(
     """Use the same retry clock for settlement and delivery."""
     if guard.retry_at:
         return time.monotonic() >= guard.retry_at
-    until = store.get("notice_after")
+    until = read_state(store, "notice_after")
     if not isinstance(until, (float, int)):
         return not retry_only
     now = time.time()
@@ -86,7 +88,7 @@ async def notify(
     store: "PluginState", target: str, phase: str, guard: "Cancellation"
 ) -> bool:
     """Called under the profile lock. One conversation per disposable profile."""
-    if store.get("notice_sent") is True:
+    if read_state(store, "notice_sent") is True:
         return True
     if not notice_due(store, guard, retry_only=False):
         return False

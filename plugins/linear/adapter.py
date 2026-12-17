@@ -19,7 +19,7 @@ from gateway.session import build_session_key
 from . import PLATFORM, binding, can_connect
 from .client import AccessDenied, Linear, ProtocolError, Prompt, SessionClosed
 from .notice import deliver, notice_due, notify
-from .state import Cancellation, Record, valid_record
+from .state import Cancellation, Record, read_state, valid_record
 from .receipts import Receipts, Activity, Evidence
 
 if TYPE_CHECKING:
@@ -86,11 +86,16 @@ class Sessions(BasePlatformAdapter):
         guard = self.cancellation
         if guard.pending is not None or guard.warned:
             return True
-        run = self.store.get("run")
+        run = read_state(self.store, "run")
         if isinstance(run, dict) and run.get("phase") in ("done", "stopped"):
             return False
-        return self.store.get("notice_sent") is not True and bool(
-            guard.retry_at or self.store.get("notice_after") is not None
+        return read_state(self.store, "notice_sent") is not True and bool(
+            guard.retry_at
+            or read_state(self.store, "notice_after") is not None
+            or (
+                isinstance(run, dict)
+                and run.get("phase") in ("opening", "needs_review", "refused")
+            )
         )
 
     def report_health(self, pending: bool) -> None:
@@ -124,7 +129,7 @@ class Sessions(BasePlatformAdapter):
         if self._admitted is not None:
             _, admitted = self._admitted
             try:
-                confirmed = self.store.get("confirmation") == admitted
+                confirmed = read_state(self.store, "confirmation") == admitted
             except STATE_ERRORS:
                 confirmed = False
             if not confirmed:
@@ -140,23 +145,16 @@ class Sessions(BasePlatformAdapter):
             try:
                 await self.listen_until_idle()
                 return
-            except STATE_ERRORS as error:
-                # Hermes wraps unreadable JSON in RuntimeError. Do not retry
-                # unrelated programming errors just because they share its type.
-                try:
-                    self.store.get("run")
-                except STATE_ERRORS:
-                    pass
-                else:
-                    if not isinstance(error, OSError):
-                        self.poll_failed()
-                        return
+            except OSError:
                 self.report_health(True)
                 if self._admitted is not None:
                     with suppress(HoldPending):
                         await self.hold(self._admitted[1])
                 await asyncio.sleep(30)
             except Exception:
+                if self._admitted is not None:
+                    with suppress(HoldPending):
+                        await self.hold(self._admitted[1])
                 self.poll_failed()
                 return
 
@@ -175,7 +173,7 @@ class Sessions(BasePlatformAdapter):
                     self.report_health(True)
                     await asyncio.sleep(30)
                     continue
-                if (self.store.get("run") or {}).get("phase") == "waiting":
+                if (read_state(self.store, "run") or {}).get("phase") == "waiting":
                     delay = 30
             except ProtocolError as exc:
                 log.warning(
@@ -183,14 +181,14 @@ class Sessions(BasePlatformAdapter):
                 )
                 delay = 60 if isinstance(exc, AccessDenied) else exc.retry_delay()
             self.report_health(self.recovery_pending())
-            stored = self.store.get("run")
+            stored = read_state(self.store, "run")
             run = self.recovery_record(stored) or stored
             if run is not None and (
                 not valid_record(run) or run.get("phase") not in ("waiting", "working")
             ):
                 if isinstance(run, dict) and run.get("phase") in ("done", "stopped"):
                     return
-                if self.store.get("notice_sent") is True:
+                if read_state(self.store, "notice_sent") is True:
                     return
                 # Readback records govern provider calls independently of local checks.
                 delay = 30
@@ -198,7 +196,7 @@ class Sessions(BasePlatformAdapter):
                     delay = min(delay, max(0, run["deadline"] - time.time()))
                 await asyncio.sleep(delay)
                 continue
-            pending = run or self.store.get("request")
+            pending = run or read_state(self.store, "request")
             if valid_record(pending):
                 delay = min(delay, max(0, pending["deadline"] - time.time()))
             await asyncio.sleep(delay)
@@ -282,7 +280,9 @@ class Sessions(BasePlatformAdapter):
         ):
             return None
         original: object = (
-            self._admitted[1] if self._admitted else self.store.get("confirmation")
+            self._admitted[1]
+            if self._admitted
+            else read_state(self.store, "confirmation")
         )
         if not valid_record(original) or original.get("phase") != "working":
             return None
@@ -341,7 +341,7 @@ class Sessions(BasePlatformAdapter):
                 except STATE_ERRORS:
                     await self.warn_unsaved()
                     return
-            run = self.store.get("run")
+            run = read_state(self.store, "run")
             if isinstance(run, dict) and run.get("phase") in (
                 "opening",
                 "planning",
@@ -351,7 +351,7 @@ class Sessions(BasePlatformAdapter):
                 "needs_review",
                 "refused",
             ):
-                if self.store.get("notice_sent") is True:
+                if read_state(self.store, "notice_sent") is True:
                     return
                 phase = run["phase"]
                 if phase in (
@@ -381,7 +381,8 @@ class Sessions(BasePlatformAdapter):
                 pending = (
                     run
                     if isinstance(error, AccessDenied) and run
-                    else self.store.get("run") or self.store.get("request")
+                    else read_state(self.store, "run")
+                    or read_state(self.store, "request")
                 )
                 # Withdrawal must take priority over writing a retry timestamp.
                 if not (
@@ -400,7 +401,7 @@ class Sessions(BasePlatformAdapter):
                             await self.hold(pending)
                             return
                     raise
-            held = self.store.get("run")
+            held = read_state(self.store, "run")
             if isinstance(held, dict) and held.get("phase") in (
                 "needs_review",
                 "refused",
@@ -422,7 +423,7 @@ class Sessions(BasePlatformAdapter):
             self.store.set("provider_after", time.time() + wait)
 
     def provider_delayed(self) -> bool:
-        after = self.store.get("provider_after")
+        after = read_state(self.store, "provider_after")
         return isinstance(after, (float, int)) and time.time() < after
 
     async def access_lost(self, pending: Record) -> bool:
@@ -430,7 +431,7 @@ class Sessions(BasePlatformAdapter):
         self._verified_digest = None
         if pending.get("phase") != "working":
             now = time.time()
-            first = self.store.get("access_lost")
+            first = read_state(self.store, "access_lost")
             if first is None:
                 try:
                     self.store.set("access_lost", now)
@@ -449,7 +450,7 @@ class Sessions(BasePlatformAdapter):
         if not await self.still_valid(run):
             return False
         phase = run["phase"]
-        previous = self.store.get("readback")
+        previous = read_state(self.store, "readback")
         count = 0
         if isinstance(previous, dict) and previous.get("phase") == phase:
             retries, next_check = previous.get("count"), previous.get("next")
@@ -482,7 +483,7 @@ class Sessions(BasePlatformAdapter):
         except ProtocolError as error:
             delay = error.retry_delay()
         # A verified plan can lead to a new, independently uncertain publication.
-        current = self.store.get("run")
+        current = read_state(self.store, "run")
         next_phase = current.get("phase") if isinstance(current, dict) else None
         if next_phase != phase:
             if (phase, next_phase) not in (
@@ -521,7 +522,7 @@ class Sessions(BasePlatformAdapter):
         plan_status = {"planning": "inProgress", "completing": "completed"}.get(phase)
         finishing = phase in ("finishing", "completing")
         if finishing:
-            confirmation = self.store.get("confirmation")
+            confirmation = read_state(self.store, "confirmation")
             if (
                 not valid_record(confirmation)
                 or confirmation.get("phase") != "working"
@@ -570,8 +571,8 @@ class Sessions(BasePlatformAdapter):
             return True
 
     async def advance(self) -> None:
-        request: object = self.store.get("request")
-        saved: object = self.store.get("run")
+        request: object = read_state(self.store, "request")
+        saved: object = read_state(self.store, "run")
         if self._admitted is None and request is None and saved is None:
             return
         if (
@@ -610,7 +611,7 @@ class Sessions(BasePlatformAdapter):
             await self.access_lost(pending)
             return
         if self.provider_delayed():
-            if self.store.get("access_lost") is not None:
+            if read_state(self.store, "access_lost") is not None:
                 await self.access_lost(pending)
             return
         async with aiohttp.ClientSession() as http:
@@ -645,8 +646,8 @@ class Sessions(BasePlatformAdapter):
                     api, token, pending, repairing=repair is not None
                 )
 
-            if self.store.get("access_lost") is not None:
-                current = self.store.get("run")
+            if read_state(self.store, "access_lost") is not None:
+                current = read_state(self.store, "run")
                 if valid_record(current) and current.get("phase") in (
                     "waiting",
                     "working",
@@ -751,7 +752,7 @@ class Sessions(BasePlatformAdapter):
                 return Evidence.UNKNOWN
 
             await asyncio.to_thread(ledger.dispatch, key, reserve)
-            admitted: object = self.store.get("run")
+            admitted: object = read_state(self.store, "run")
             if not valid_record(admitted) or admitted.get("phase") != "working":
                 await self.hold(run)
                 return
@@ -776,7 +777,7 @@ class Sessions(BasePlatformAdapter):
                     allow_gateway_control=False,
                 )
             )
-        elif self.store.get("confirmation") == run:
+        elif read_state(self.store, "confirmation") == run:
             if not plan_complete:
                 self.store.set("run", dict(run, phase="completing"))
                 await api.plan(token, sid, [(cfg["plan"], "completed")])
