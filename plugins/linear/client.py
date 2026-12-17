@@ -7,6 +7,8 @@ from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
+OUTCOMES = ("It finished with the change", "It finished without the change", "Not sure")
+
 VERIFY = """
 query Verify($issue: String!) {
   viewer { id app active organization { id } }
@@ -54,26 +56,11 @@ query CheckActivity($id: String!) {
 }
 """
 
-READBACK = """
-query Readback($session: String!, $kind: String!) {
-  agentSession(id: $session) {
-    id issue { id } appUser { id organization { id } } dismissedAt archivedAt
-    plan
-    activities(first: 2, orderBy: createdAt, filter: {type: {eq: $kind}}) {
-      nodes { archivedAt ephemeral signal user { id } content {
-        __typename
-        ... on AgentActivityResponseContent { body }
-        ... on AgentActivityElicitationContent { body }
-      } }
-    }
-  }
-}
-"""
-
 READ = """
 query Read($session: String!, $after: String) {
+  viewer { id app active organization { id } }
   agentSession(id: $session) {
-    id issue { id } appUser { id organization { id } } dismissedAt archivedAt
+    id issue { id archivedAt } appUser { id organization { id } } dismissedAt archivedAt
     activities(first: 25, after: $after, orderBy: createdAt, filter: {type: {eq: "prompt"}}) {
       nodes { id createdAt signal user { id active app } content { __typename ... on AgentActivityPromptContent { body } } }
       pageInfo { hasNextPage endCursor }
@@ -143,7 +130,7 @@ class Linear:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
-                if response.status in (401, 403) and query in (READ, READBACK, VERIFY):
+                if response.status in (401, 403) and query in (READ, VERIFY):
                     raise AccessDenied(
                         "Linear refused access", response.headers.get("Retry-After")
                     )
@@ -170,9 +157,14 @@ class Linear:
 
     async def verify(self, token: str, workspace: str, app: str, issue: str) -> bool:
         data = await self._request(token, VERIFY, {"issue": issue}, None)
+        return self.in_scope(data, data.get("issue"), workspace, app, issue)
+
+    @staticmethod
+    def in_scope(
+        data: dict[str, Any], target: Any, workspace: str, app: str, issue: str
+    ) -> bool:
         try:
             viewer = data["viewer"]
-            target = data["issue"]
             ids = (viewer["organization"]["id"], viewer["id"], target["id"])
             flags = (viewer["app"], viewer["active"])
             archived = target["archivedAt"]
@@ -223,6 +215,7 @@ class Linear:
         body: str,
         *,
         activity_id: str | None = None,
+        recovery: bool = False,
     ) -> None:
         if kind not in {"thought", "elicitation", "response", "error"}:
             raise ValueError("Unsupported public activity")
@@ -232,6 +225,11 @@ class Linear:
             "agentSessionId": session,
             "content": {"type": kind, "body": body},
         }
+        if recovery:
+            activity["signal"] = "select"
+            activity["signalMetadata"] = {
+                "options": [{"label": value, "value": value} for value in OUTCOMES]
+            }
         if activity_id is not None:
             activity["id"] = activity_id
         await self._request(token, PUBLISH, {"input": activity}, "agentActivityCreate")
@@ -277,6 +275,7 @@ class Linear:
         body: str,
         final: bool,
         asking: bool,
+        recovery: bool = False,
     ) -> bool:
         row = await self._request(
             token, CHECK_ACTIVITY, {"id": activity_id}, "agentActivity"
@@ -287,7 +286,7 @@ class Linear:
                 row["id"] == activity_id
                 and row["archivedAt"] is None
                 and row["ephemeral"] is False
-                and row["signal"] is None
+                and row["signal"] == ("select" if recovery else None)
                 and row["user"]["id"] == app
                 and target["id"] == session
                 and target["issue"]["id"] == issue
@@ -305,64 +304,6 @@ class Linear:
             )
         except (KeyError, TypeError):
             raise ProtocolError("Incomplete activity evidence") from None
-
-    async def matches_write(
-        self,
-        token: str,
-        session: str,
-        *,
-        workspace: str,
-        issue: str,
-        app: str,
-        kind: str,
-        body: str,
-        plan_status: str | None,
-    ) -> bool:
-        """Require the exact public activity or a plan with no subsequent publication."""
-        expected = {
-            "response": "AgentActivityResponseContent",
-            "elicitation": "AgentActivityElicitationContent",
-        }[kind]
-        record = await self._request(
-            token, READBACK, {"session": session, "kind": kind}, "agentSession"
-        )
-        try:
-            owner = record["appUser"]
-            nodes = record["activities"]["nodes"]
-            scoped = (
-                record["id"] == session
-                and owner["id"] == app
-                and owner["organization"]["id"] == workspace
-                and record["issue"]["id"] == issue
-                and isinstance(nodes, list)
-            )
-            if not scoped:
-                return False
-            closed = _closed(record)
-            if closed and (plan_status is not None or kind != "response"):
-                raise SessionClosed("Session closed during publication")
-            if plan_status is not None:
-                plan = record["plan"]
-                return (
-                    nodes == []
-                    and isinstance(plan, dict)
-                    and plan.get("entries")
-                    == [{"content": body, "status": plan_status}]
-                )
-            matches = (
-                len(nodes) == 1
-                and nodes[0]["archivedAt"] is None
-                and nodes[0]["ephemeral"] is False
-                and nodes[0]["signal"] is None
-                and nodes[0]["user"]["id"] == app
-                and nodes[0]["content"]["__typename"] == expected
-                and nodes[0]["content"]["body"] == body
-            )
-            if closed and not matches:
-                raise SessionClosed("Final result unverified on closed session")
-            return matches
-        except (TypeError, KeyError):
-            raise ProtocolError("Incomplete activity readback") from None
 
     async def prompts(
         self,
@@ -390,14 +331,16 @@ class Linear:
         if type(page_limit) is not int or page_limit < 1:
             raise ValueError("Expected a positive page budget")
         for _ in range(page_limit):
-            record = await self._request(
-                token, READ, {"session": session, "after": after}, "agentSession"
+            data = await self._request(
+                token, READ, {"session": session, "after": after}, None
             )
             try:
+                record = data["agentSession"]
+                if not self.in_scope(data, record["issue"], workspace, app, issue):
+                    raise ProtocolError("Account mismatch")
                 owner = record["appUser"]
                 if (
                     record["id"] != session
-                    or record["issue"]["id"] != issue
                     or owner["id"] != app
                     or owner["organization"]["id"] != workspace
                 ):

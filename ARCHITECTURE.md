@@ -53,8 +53,7 @@ The originating turn can publish until the agent asks or the designated
 operator intervenes. The plugin verifies the Linear session and sender,
 reserves the message and supplies issue context to a private Hermes turn.
 The turn gets authority only for that issue. The origin cannot race it
-to publish a stale result. The older scheduled exchange stays isolated
-for regression testing. Reconcile uncertain delivery with the original
+to publish a stale result. Reconcile uncertain delivery with the original
 system before another attempt. See the [receipt contract](plugins/linear/DESIGN.md).
 
 Slack remains a separate Hermes platform. A future handoff must bind the

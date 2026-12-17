@@ -170,11 +170,16 @@ async def exercise(
     if case == "issue-no-grants":
         assert not result.get("accepted") and not records
         return
-    if case == "issue-read-outage":
+    if case in ("issue-read-outage", "issue-access-renewed"):
         assert not result.get("accepted")
         assert writes() == [{"issueId": "issue"}]
         result = await call("start", start)
-    if case in ("issue-denied", "issue-lost-start"):
+    if case in (
+        "issue-denied",
+        "issue-lost-start",
+        "issue-limited-create",
+        "issue-dismissed",
+    ):
         assert not result.get("accepted")
         assert not (await call("start", start)).get("accepted")
         assert writes() == ([] if case == "issue-denied" else [{"issueId": "issue"}])
@@ -203,7 +208,13 @@ async def exercise(
     progress = dict(
         issue="issue", plan=revised, progress="Three jobs remain", revision=1
     )
-    if case in ("issue-resume", "issue-effect", "issue-recover", "issue-approval"):
+    if case in (
+        "issue-resume",
+        "issue-source",
+        "issue-effect",
+        "issue-recover",
+        "issue-approval",
+    ):
         commands: list[str] = []
         release = threading.Event()
         committed = threading.Event()
@@ -260,7 +271,7 @@ async def exercise(
                     return "done"
 
                 try:
-                    if case == "issue-effect":
+                    if case in ("issue-effect", "issue-source"):
                         dispatched: list[str] = []
 
                         def spawn_child(args: dict[str, Any]) -> str:
@@ -320,7 +331,7 @@ async def exercise(
                     raise
             else:
                 context = json.loads(event.text)
-                if case == "issue-effect":
+                if case in ("issue-effect", "issue-source"):
                     effects = []
 
                     async def submit(operation: str, **args: Any) -> dict[str, Any]:
@@ -341,15 +352,17 @@ async def exercise(
                         assert not (await submit("complete", **done)).get("accepted")
                         await resumed.put(context)
                         return None
-                    if event.message_id == "verified":
-                        assert (await submit("complete", **done)).get("accepted")
-                        await resumed.put(context)
-                        return None
-                    assert not (await submit("complete", **done)).get("accepted")
+                    assert not (
+                        await submit("complete", **dict(done, evidence=""))
+                    ).get("accepted")
 
                     def attempt(args: dict[str, Any]) -> str:
                         effects.append("replayed")
-                        return "ok"
+                        return json.dumps(
+                            {"success": True, "entries": int(committed.is_set())}
+                            if case == "issue-source"
+                            else {"success": False, "error": "log unavailable"}
+                        )
 
                     run_tool_execution_middleware(
                         "write_fixture",
@@ -360,6 +373,12 @@ async def exercise(
                         tool_call_id="stale",
                     )
                     assert not effects
+                    if event.message_id == "confirmed":
+                        assert (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
+                    assert not (await submit("complete", **done)).get("accepted")
+
                     assert "verify" in context["recovery"].lower()
                     run_tool_execution_middleware(
                         "read_fixture",
@@ -370,6 +389,10 @@ async def exercise(
                         tool_call_id="read",
                     )
                     assert len(effects) == 1
+                    if case == "issue-source":
+                        assert (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
                     assert not (await submit("complete", **done)).get("accepted")
                     assert (
                         await submit(
@@ -398,7 +421,11 @@ async def exercise(
                 while len(writes()) <= after:
                     await asyncio.sleep(0.05)
             activity = writes()[after]["content"]
-            assert activity["type"] in ("response", "error")
+            assert activity["type"] == (
+                "response"
+                if after == 5 and case not in ("issue-recover", "issue-approval")
+                else "elicitation"
+            )
             return str(activity["body"])
 
         def platform() -> Any:
@@ -462,24 +489,47 @@ async def exercise(
             post("stop", "Stop", stop=True)
             await asyncio.wait_for(cancelled.wait(), 12)
             status = await notice(5)
-            if case == "issue-effect":
+            if case in ("issue-effect", "issue-source"):
                 release.set()
                 assert await asyncio.to_thread(committed.wait, 2)
                 assert "Stop requested" in status and "verification" in status, status
                 post("resume", "Resume")
-                await asyncio.wait_for(resumed.get(), 12)
+                review = await asyncio.wait_for(resumed.get(), 12)
+                (action,) = review["interrupted"]
+                assert (
+                    action["tool"] == "write_fixture" and action["step"] == "Check age"
+                )
+                assert "started" in action
                 assert "verification" in (await notice(6)).lower()
                 await adapter.disconnect()
                 adapter = platform()
                 assert await adapter.connect()
                 post("retry", "Resume")
                 await asyncio.wait_for(resumed.get(), 12)
-                assert "Verified" in str(writes()[-1])
-                post("unsure", "I don't know")
+                if case == "issue-source":
+                    assert writes()[-1]["content"]["type"] == "response"
+                    return
+                question = writes()[-1]
+                assert question["signal"] == "select"
+                assert [o["value"] for o in question["signalMetadata"]["options"]] == [
+                    "It finished with the change",
+                    "It finished without the change",
+                    "Not sure",
+                ]
+                post("unsure", "Verified")
                 await asyncio.wait_for(resumed.get(), 12)
-                post("verified", "Verified")
+                post("unclear", "Not sure")
                 await asyncio.wait_for(resumed.get(), 12)
-                assert received == ["running", "resume", "retry", "unsure", "verified"]
+                post("confirmed", "It finished with the change")
+                await asyncio.wait_for(resumed.get(), 12)
+                assert received == [
+                    "running",
+                    "resume",
+                    "retry",
+                    "unsure",
+                    "unclear",
+                    "confirmed",
+                ]
                 return
             assert "Resume" in status
         finally:
@@ -688,6 +738,10 @@ async def exercise(
             assert not (await call("complete", done)).get("accepted")
         assert len(writes()) == (7 if case == "issue-false-match" else 6)
         return
+    if case == "issue-receipt-outage":
+        for _ in range(2):
+            assert not (await call("complete", done)).get("accepted")
+        assert len(writes()) == 7
     if case == "issue-read-receipt":
         assert not (await call("complete", done)).get("accepted")
         listener = platform_registry.create_adapter(

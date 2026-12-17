@@ -12,7 +12,6 @@ provides_tools:
   - linear_session_ask
   - linear_session_update
   - linear_session_complete
-  - linear_session_confirm
 provides_middleware:
   - tool_execution
 provides_hooks:

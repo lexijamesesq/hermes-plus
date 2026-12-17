@@ -45,6 +45,7 @@ class Change:
     body: str
     final: bool
     asking: bool = False
+    recovery: bool = False
 
     @classmethod
     def parse(cls, operation: str, args: dict[str, Any]) -> "Change":
@@ -192,11 +193,12 @@ async def submit(
     if mark and mark.review and change.asking:
         change = replace(
             change,
+            recovery=True,
             body=change.body
-            + "\n\nCheck the change at its source. Only after it has settled and you know the result, send Verified by itself to release the restriction. Describe any corrections first.",
+            + "\n\nWhich outcome can you confirm at the source? If still running, choose Not sure.",
         )
-    if mark and mark.review and change.final:
-        return reject("Ask for confirmation of the interrupted effect first")
+    if mark and mark.review and change.final and not mark.checked:
+        return reject("Check the source first or ask about the interrupted action")
     if mark and (mark.issue != change.issue or not mark.live):
         return reject("Different issue")
     store = ctx.state
@@ -302,6 +304,7 @@ async def submit(
                     body=change.body,
                     final=change.final,
                     asking=change.asking,
+                    recovery=change.recovery,
                 ):
                     return reject("Activity unconfirmed. Do not repeat it.")
             else:
@@ -338,6 +341,7 @@ async def submit(
                     else "thought",
                     change.body,
                     activity_id=saved["activity"],
+                    recovery=change.recovery,
                 )
             confirm(saved, change)
             store.set(key, saved)
@@ -440,6 +444,19 @@ def register_work(ctx: "PluginContext", listening: Event) -> None:
             return reject("Cannot verify issue work. Check the saved record.")
         if not issue_tool:
             result = next_call()
+            if mark and mark.review and receipt == "":
+                # The agent judges evidence. A read never grants write access.
+                mark.checked = False
+                try:
+                    data = json.loads(result) if isinstance(result, str) else result
+                    mark.checked = bool(
+                        isinstance(data, dict)
+                        and not data.get("error")
+                        and data.get("success") is True
+                    )
+                except Exception:
+                    # Never propagate after next_call: Hermes may retry middleware.
+                    pass
             if work and receipt:
                 try:
                     tool_returned(ctx, work.issue, receipt)

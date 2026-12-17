@@ -31,8 +31,7 @@ make consumer
 This builds `dist/linear.tar.gz` from **committed HEAD**, extracts it into a
 fresh profile and exercises the gateway with a simulated model and Linear
 server. Only the archive and test driver are mounted. The checks exercise the
-issue tools through Hermes middleware and the older conversation through
-the gateway. They use synthetic accounts and simulated Linear responses.
+issue tools through Hermes middleware and restart the gateway during work. They use synthetic accounts and simulated Linear responses.
 
 Use `make verify` to test changes in your working tree. See the
 [contributor guide](CONTRIBUTING.md), [architecture](ARCHITECTURE.md),

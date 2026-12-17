@@ -19,7 +19,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult, ExecApproval
 from gateway.platforms.event import MessageEvent
 
 from . import PLATFORM, can_connect
-from .client import Linear, Prompt, ProtocolError
+from .client import OUTCOMES, Linear, Prompt, ProtocolError
 from .work import Change, Pickup, confirm, digest, text
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ UNCERTAIN = (
 VERIFY = (
     "Verify the interrupted action at its source. It may already have taken effect. "
     "Only configured read-only checks and issue reports are available. "
-    "End with linear_session_ask. Report what you found, remaining uncertainty and the proposed next step. "
+    "Check the source first if possible. If it proves all work finished, use linear_session_complete with evidence. Otherwise use linear_session_ask to report the finding and remaining uncertainty. "
     "Never repeat the action or infer success from the interruption."
 )
 PRIVATE = "Use the Linear issue tools. Ordinary messages stay private."
@@ -54,6 +54,7 @@ class Admission:
     live: bool = True
     started: bool = False
     review: bool = False
+    checked: bool = False
     approval_declined: bool = False
     event: MessageEvent | None = None
 
@@ -153,9 +154,8 @@ def tool_returned(ctx: "PluginContext", issue: str, call_id: str) -> None:
 
 
 def preserve_interruption(saved: dict[str, Any]) -> None:
-    interrupted = saved.pop("effect", None)
-    if interrupted:
-        saved["interrupted"] = interrupted
+    # An empty record means Hermes could not confirm interruption.
+    saved.setdefault("interrupted", {}).update(saved.pop("effect", {}))
 
 
 def outstanding(saved: dict[str, Any], prompts: list[Prompt]) -> list[Prompt]:
@@ -179,19 +179,18 @@ def reserve(saved: dict[str, Any], replies: list[Prompt], lost: bool) -> str:
     messages = [
         p for p in replies if not lost or p.body.strip().casefold() != "resume"
     ] or [current]
-    recovery = {}
-    if saved.get("review"):
+    recovery: dict[str, Any] = {}
+    if "interrupted" in saved:
+        recovery["interrupted"] = list(saved.get("interrupted", {}).values())
         if (
             saved["phase"] == "waiting"
             and not lost
             and len(replies) == 1
-            and current.body.strip().casefold() == "verified"
+            and current.body.strip() in OUTCOMES[:2]
         ):
-            saved.pop("review")
-            saved.pop("uncertain", None)
             saved.pop("interrupted", None)
             recovery["recovery"] = (
-                "The operator verified the outside action. Check the result before proceeding. Never repeat it based on this acknowledgement alone."
+                "The operator reports the outcome in the instruction. Verify at source before any further change. This answer does not authorize repeating the action."
             )
         else:
             recovery["recovery"] = VERIFY
@@ -213,6 +212,16 @@ def reserve(saved: dict[str, Any], replies: list[Prompt], lost: bool) -> str:
     return context
 
 
+class StopRequest(MessageEvent):
+    """Observe the gateway's public acceptance hook, not the text of its reply."""
+
+    accepted = False
+
+    def accept_interrupt(self) -> None:
+        super().accept_interrupt()
+        self.accepted = True
+
+
 class Steering(BasePlatformAdapter):
     def __init__(
         self, config: PlatformConfig, ctx: "PluginContext", listening: Event
@@ -226,7 +235,7 @@ class Steering(BasePlatformAdapter):
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if (
-            not can_connect(self.ctx.state)
+            not can_connect()
             or not self.ctx.get_config("operator")
             or get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS")
             != self.ctx.get_config("operator")
@@ -273,7 +282,6 @@ class Steering(BasePlatformAdapter):
                 await asyncio.sleep(delay)
 
     async def interrupt(self, sid: str, operator: str, stop_id: str) -> bool:
-        from .adapter import StopRequest
 
         mark = self.active.get(sid)
         if mark is None:
@@ -298,15 +306,26 @@ class Steering(BasePlatformAdapter):
             raise ProtocolError("Linear grant changed")
 
     async def notify(
-        self, api: Linear, token: str, key: str, saved: dict[str, Any], body: str
+        self,
+        api: Linear,
+        token: str,
+        key: str,
+        saved: dict[str, Any],
+        body: str,
+        *,
+        stopped: bool = False,
     ) -> None:
         self.check_grant(token)
         # Journal before sending. A timeout can hide a successful write.
-        receipt = {"id": str(uuid4()), "body": body}
+        receipt = {
+            "id": str(uuid4()),
+            "body": body,
+            "kind": "response" if stopped else "elicitation",
+        }
         saved["notice"] = receipt
         self.ctx.state.set(key, saved)
         await api.publish(
-            token, saved["session"], "response", body, activity_id=receipt["id"]
+            token, saved["session"], receipt["kind"], body, activity_id=receipt["id"]
         )
         del saved["notice"]
         self.ctx.state.set(key, saved)
@@ -343,7 +362,7 @@ class Steering(BasePlatformAdapter):
         sid = saved["session"]
         fingerprints = [digest([p.id, p.body]) for p in replies]
         previous = saved.get("held")
-        unsafe = saved.get("effect") or saved.get("uncertain") or saved.get("review")
+        unsafe = saved.get("effect") or "interrupted" in saved
         guidance = (
             RECOVERY
             if not unsafe
@@ -374,7 +393,6 @@ class Steering(BasePlatformAdapter):
         self.check_grant(token)
         await self.discard(sid, self.ctx.get_config("operator"), consent)
         if unsafe:
-            saved["review"] = True
             preserve_interruption(saved)
         # Completion of the command is not proof a new turn started. Keep
         # the reservation until the gateway admits the continuation.
@@ -406,9 +424,9 @@ class Steering(BasePlatformAdapter):
         if get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS") != operator:
             raise ProtocolError("Operator grant changed")
         token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
-        if not await api.verify(token, workspace, app, issue):
-            raise ProtocolError("Account mismatch")
         if saved["phase"] == "publishing":
+            if not await api.verify(token, workspace, app, issue):
+                raise ProtocolError("Account mismatch")
             if sid in self.active:
                 return
             with (store.data_dir / key).open("ab") as lock:
@@ -429,6 +447,7 @@ class Steering(BasePlatformAdapter):
                     body=change.body,
                     final=change.final,
                     asking=change.asking,
+                    recovery=change.recovery,
                 ):
                     raise ProtocolError("Unverified publication")
                 confirm(saved, change)
@@ -482,7 +501,7 @@ class Steering(BasePlatformAdapter):
                     else "Hermes declined a command approval request because this conversation cannot handle approvals. "
                     + (
                         "Send Resume by itself for verification only. Check any earlier actions before choosing a different approach."
-                        if saved.get("uncertain")
+                        if "interrupted" in saved
                         else "Send a different approach and then Resume by itself."
                     ),
                 )
@@ -497,8 +516,8 @@ class Steering(BasePlatformAdapter):
                     app=app,
                     issue=issue,
                     body=receipt["body"],
-                    final=True,
-                    asking=False,
+                    final=receipt.get("kind") != "elicitation",
+                    asking=receipt.get("kind") == "elicitation",
                 ):
                     raise ProtocolError("Unconfirmed control notice")
                 del saved["notice"]
@@ -537,24 +556,21 @@ class Steering(BasePlatformAdapter):
                 if resume is None:
                     saved["seen"].extend(digest([p.id, p.body]) for p in replies)
                     body = "I saved your note. Work remains paused. " + guidance
-                    if saved.get("uncertain"):
+                    if "interrupted" in saved:
                         body = "I saved your note. " + UNCERTAIN
                     await self.notify(api, token, key, saved, body)
                     return
-                if saved.get("uncertain"):
-                    saved["review"] = True
-                    preserve_interruption(saved)
                 saved["seen"].extend(digest([p.id, p.body]) for p in replies[:resume])
                 replies = replies[resume:]
             self.check_grant(token)
             # Claiming an issue revokes the pickup turn under the same lock
             # used to authorize tools. Account for its outstanding actions.
             if not saved.get("message") and saved.get("effect"):
-                saved.update(review=True, uncertain=True)
                 preserve_interruption(saved)
+            review = "interrupted" in saved
             context = reserve(saved, replies, bool(lost))
             store.set(key, saved)
-        await self.dispatch(saved, operator, context)
+        await self.dispatch(saved, operator, context, review)
 
     async def stop_issue(
         self,
@@ -575,13 +591,15 @@ class Steering(BasePlatformAdapter):
         saved.pop("blocked", None)
         if not lost:
             saved.pop("reserved", None)
+        if saved.get("effect"):
+            preserve_interruption(saved)
         store.set(key, saved)
         confirmed = await self.interrupt(sid, operator, stop_id)
-        if not confirmed or saved.get("effect"):
-            saved["uncertain"] = True
+        if not confirmed:
+            preserve_interruption(saved)
         if not lost:
             saved.pop("running", None)
-        if saved.get("uncertain"):
+        if "interrupted" in saved:
             status = (
                 "Stop requested. Further issue tool calls are blocked. " + UNCERTAIN
             )
@@ -594,13 +612,13 @@ class Steering(BasePlatformAdapter):
                     "Resume authorizes discarding the lost turn without replay. "
                     + UNCERTAIN
                 )
-                if saved.get("uncertain")
+                if "interrupted" in saved
                 else RECOVERY
             )
-        await self.notify(api, token, key, saved, status)
+        await self.notify(api, token, key, saved, status, stopped=True)
 
     async def dispatch(
-        self, saved: dict[str, Any], operator: str, context: str
+        self, saved: dict[str, Any], operator: str, context: str, review: bool
     ) -> None:
         sid, message = saved["session"], saved["message"]
         mark = Admission(
@@ -609,7 +627,10 @@ class Steering(BasePlatformAdapter):
             operator,
             message,
             saved["origin"],
-            review=bool(saved.get("review")),
+            # An outcome can support a report. Never run another change
+            # in the turn that receives that outcome.
+            review=review,
+            checked=review and "interrupted" not in saved,
         )
         self.active[sid] = mark
 
@@ -674,16 +695,16 @@ class Steering(BasePlatformAdapter):
                         if (mark.review or mark.approval_declined) and saved[
                             "phase"
                         ] == "open":
+                            if mark.review or saved.get("effect"):
+                                preserve_interruption(saved)
                             saved.update(
                                 phase="stopped",
-                                uncertain=bool(mark.review or saved.get("effect")),
                                 blocked="verification" if mark.review else "approval",
                             )
                         saved.pop("running")
                         if saved.get("effect") and saved["phase"] == "open":
-                            saved.update(
-                                phase="stopped", uncertain=True, blocked="unsettled"
-                            )
+                            preserve_interruption(saved)
+                            saved.update(phase="stopped", blocked="unsettled")
                         store.set(key, saved)
 
     async def _send_exec_approval_prompt(
@@ -725,7 +746,7 @@ def register(ctx: "PluginContext") -> Event:
         check_fn=lambda: True,
         allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
         allowlist_suppresses_pairing=True,
-        is_connected=lambda config: can_connect(ctx.state),
+        is_connected=lambda config: can_connect(),
         validate_target_ref_fn=lambda chat_id: PRIVATE,
         standalone_sender_fn=refuse,
     )

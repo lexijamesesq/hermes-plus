@@ -115,11 +115,16 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.requests)
 
     def page(
-        self, nodes: list[dict[str, Any]], cursor: str | None = None, **changes: object
+        self,
+        nodes: list[dict[str, Any]],
+        cursor: str | None = None,
+        *,
+        viewer: str = "app",
+        **changes: object,
     ) -> None:
         record: dict[str, object] = {
             "id": "session",
-            "issue": {"id": "issue"},
+            "issue": {"id": "issue", "archivedAt": None},
             "appUser": {"id": "app", "organization": {"id": "workspace"}},
             "dismissedAt": None,
             "archivedAt": None,
@@ -129,7 +134,21 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             },
         }
         record.update(changes)
-        self.responses.append(web.json_response({"data": {"agentSession": record}}))
+        self.responses.append(
+            web.json_response(
+                {
+                    "data": {
+                        "agentSession": record,
+                        "viewer": {
+                            "id": viewer,
+                            "active": True,
+                            "app": True,
+                            "organization": {"id": "workspace"},
+                        },
+                    }
+                }
+            )
+        )
 
     def prompt(
         self, key: str, user: str = "operator", stop: bool = False, second: int = 10
@@ -155,6 +174,13 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
             reconciled=reconciled,
             page_limit=page_limit,
         )
+
+    async def test_read_checks_the_current_token_holder_in_one_request(self) -> None:
+        self.page([self.prompt("reply")], viewer="different")
+        with self.assertRaises(ProtocolError):
+            await self.poll()
+        self.assertEqual(len(self.requests), 1)
+        self.assertIn("viewer", self.requests[0][1]["query"])
 
     async def test_stop_preempts_stale_work_across_pages(self) -> None:
         self.page(

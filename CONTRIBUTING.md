@@ -14,7 +14,7 @@ Use only synthetic identities and disposable profiles.
 
 | Command | What it proves |
 | --- | --- |
-| `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
+| `make unit` | Working source passes Python unittest discovery, including HTTP loopback, pagination and failure handling. |
 | `make validate` | The pinned Hermes CLI validates the plugin manifest and default registrations. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
 | `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
