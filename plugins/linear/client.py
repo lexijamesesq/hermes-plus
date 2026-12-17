@@ -129,10 +129,9 @@ class RateLimit:
     until: float = 0
 
     def throttle(self, headers: Mapping[str, str]) -> ProtocolError:
-        delay = headers.get("Retry-After", "")
-        seconds = (
-            int(delay) if delay.isascii() and delay.isdigit() and len(delay) < 10 else 0
-        )
+        error = ProtocolError("Linear rate limit", headers.get("Retry-After"))
+        minimum = error.retry_delay()
+        seconds = minimum
         for resource in ("Requests", "Endpoint-Requests", "Complexity"):
             prefix = "X-RateLimit-" + resource
             reset = headers.get(prefix + "-Reset", "")
@@ -143,8 +142,10 @@ class RateLimit:
                 and len(reset) <= 14
             ):
                 seconds = max(seconds, ceil(int(reset) / 1000 - time.time()))
-        self.until = max(self.until, time.monotonic() + max(60, seconds))
-        return ProtocolError("Linear rate limit", str(seconds or 60))
+        if not error.retry_after or seconds > minimum:
+            error.retry_after = str(seconds)
+        self.until = max(self.until, time.monotonic() + seconds)
+        return error
 
 
 class Linear:

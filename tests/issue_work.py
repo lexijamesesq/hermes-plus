@@ -153,10 +153,11 @@ async def exercise(
                 if returning:
                     await asyncio.sleep(11)
                 elif case.startswith("issue-origin-wake"):
-                    if case.endswith("refused"):
-                        while sum("query Read(" in r["query"] for r in records) < 3:
-                            await asyncio.sleep(0.05)
-                        await asyncio.sleep(0.2)
+                    # Wait for the first scheduled read after the two pickup
+                    # reads. Send Stop well before the next five-second round.
+                    while sum("query Read(" in r["query"] for r in records) < 3:
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.2)
                     stop = prompt("stop")
                     stop["signal"] = "stop"
                     prompts.insert(0, stop)
@@ -210,10 +211,16 @@ async def exercise(
                     while not any("query CheckActivity" in r["query"] for r in records):
                         await asyncio.sleep(0.05)
                     await asyncio.sleep(1)
-                notices = writes()[3:]
+                notices = [
+                    r["variables"]["input"]
+                    for r in records
+                    if "agentActivityCreate" in r["query"]
+                    and r["variables"]["input"]["content"]["type"] == "elicitation"
+                ]
                 assert len(notices) == (2 if case == "issue-controls-absent" else 1), (
                     "missing or duplicated recovery question"
                 )
+                assert notices[0]["id"] and notices[0]["id"] == notices[-1]["id"]
                 assert notices[0] == notices[-1] and changes == ["before"]
             if case == "issue-controls-503":
                 async with asyncio.timeout(12):
