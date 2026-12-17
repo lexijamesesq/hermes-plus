@@ -4,11 +4,15 @@ import asyncio
 from collections.abc import Callable
 from importlib.metadata import entry_points
 from threading import Lock
+from time import monotonic
 
 from agent.secret_scope import serves_routed_profile
 from gateway.platforms._shared import get_scoped_secret
 
 from .client import AccessDenied
+
+
+LOOKUP_SECONDS = 25
 
 
 class Credentials:
@@ -46,27 +50,37 @@ class Credentials:
                 self._token = ""
                 self._rejected = token
 
-    def _resolve(self) -> str:
-        # Tool calls and the gateway listener can run on different event loops.
-        with self._worker:
-            try:
-                if self.provider:
-                    token = self.provider(self._rejected)
-                    with self._state:
-                        if (
-                            isinstance(token, str)
-                            and token.strip()
-                            and token != self._rejected
-                        ):
-                            self._token = token
-                            self._rejected = None
-                            return token
-            except Exception:
-                pass
-            self._token = ""
+    def _resolve(self, deadline: float) -> str:
+        # A timed-out synchronous provider can still be running. Never queue
+        # another lookup behind it indefinitely or publish a late result.
+        if not self._worker.acquire(timeout=max(0, deadline - monotonic())):
+            raise TimeoutError
+        try:
+            if self.provider and monotonic() < deadline:
+                token = self.provider(self._rejected)
+                with self._state:
+                    if (
+                        monotonic() < deadline
+                        and isinstance(token, str)
+                        and token.strip()
+                        and token != self._rejected
+                    ):
+                        self._token = token
+                        self._rejected = None
+                        return token
             raise AccessDenied("Linear credential unavailable")
+        finally:
+            self._worker.release()
 
     async def token(self) -> str:
         if self.static:
             return self.current
-        return await asyncio.to_thread(self._resolve)
+        try:
+            async with asyncio.timeout(LOOKUP_SECONDS):
+                return await asyncio.to_thread(
+                    self._resolve, monotonic() + LOOKUP_SECONDS
+                )
+        except Exception:
+            with self._state:
+                self._token = ""
+            raise AccessDenied("Linear credential unavailable") from None

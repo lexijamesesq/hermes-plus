@@ -64,6 +64,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             )
             (home / "sample.py").write_text("""
 import asyncio
+import time
+slow = False
+def delay():
+    global slow
+    slow = True
 current = "first"
 failures = 0
 offline = False
@@ -72,6 +77,8 @@ def set_offline():
     offline = True
 def token(rejected=None):
     global current, failures
+    if slow:
+        time.sleep(31)
     if offline:
         failures += 1
         raise RuntimeError("private failure")
@@ -93,6 +100,19 @@ def token(rejected=None):
         from hermes_cli.config import platform_manifest_secret_envs
 
         assert "LINEAR_AGENT_TOKEN" in platform_manifest_secret_envs(home)
+        from hermes_cli.plugins_manifest import (
+            parse_manifest_file,
+            validate_config_schema,
+        )
+
+        directory = home / "plugins/linear"
+        manifest = parse_manifest_file(directory / "plugin.yaml", directory, "user", "")
+        assert manifest
+        settings = config["plugins"]["entries"]["linear"]["settings"]
+        assert not validate_config_schema("linear", manifest.config_schema, settings)
+        assert validate_config_schema(
+            "linear", manifest.config_schema, dict(settings, credential_provider=42)
+        )
 
     records: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []
@@ -239,6 +259,10 @@ def token(rejected=None):
             data = {"agentActivityCreate": {"success": True}}
         else:
             listening = sum(r["query"] == query for r in records) > 2
+            if case == "issue-provider-renew" and listening:
+                if request.headers["Authorization"] == "Bearer first":
+                    return web.Response(status=401)
+                assert request.headers["Authorization"] == "Bearer replacement"
             if (
                 case.startswith("issue-controls-")
                 and case != "issue-controls-disconnect"
@@ -328,6 +352,8 @@ if __name__ == "__main__":
         "issue-provider",
         "issue-provider-write",
         "issue-provider-missing",
+        "issue-provider-renew",
+        "issue-provider-timeout",
         "issue-work",
         "issue-direction",
         "issue-resume",

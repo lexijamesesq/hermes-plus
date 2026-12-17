@@ -50,7 +50,10 @@ example = "example_auth:token"
 
 The plugin calls `token(rejected: str | None) -> str` on a worker thread.
 The provider owns credential lookup, caching, expiry and replacement. Use
-bounded timeouts and keep the same app identity and scopes. After HTTP 401,
+bounded timeouts and keep the same app identity and scopes. The plugin stops
+waiting after 25 seconds. It cannot kill a blocked provider thread. Late
+results are discarded. On failure the listener backs off for a minute per
+issue, which can delay Stop. Restart the gateway if the provider hangs. After HTTP 401,
 the next lookup receives the rejected token and must return a different one
 or raise. The plugin checks authority again before continuing. It never
 replays a write to renew access. A missing, ambiguous or failing provider
