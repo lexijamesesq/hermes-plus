@@ -254,10 +254,10 @@ async def exercise(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
         )
         assert listener
-        received: list[dict[str, Any]] = []
+        pickup_contexts: list[dict[str, Any]] = []
 
         async def continue_work(event: Any) -> None:
-            received.append(json.loads(event.text))
+            pickup_contexts.append(json.loads(event.text))
 
         listener.set_message_handler(continue_work)
         assert await listener.connect()
@@ -267,12 +267,14 @@ async def exercise(
                     await asyncio.sleep(0.05)
             question = writes()[2]["content"]
             assert question["type"] == "elicitation" and "continue" in question["body"]
-            assert not received
+            assert not pickup_contexts
             prompts.insert(0, prompt("continue"))
             async with asyncio.timeout(16):
-                while not received:
+                while not pickup_contexts:
                     await asyncio.sleep(0.05)
-            assert len(received) == 1 and start["finding"] in json.dumps(received)
+            assert len(pickup_contexts) == 1 and start["finding"] in json.dumps(
+                pickup_contexts
+            )
             assert len(writes()) == 3
         finally:
             await listener.disconnect()
