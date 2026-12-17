@@ -42,11 +42,19 @@ enough local evidence to avoid replaying uncertain work. Linear session
 operations use a narrow GraphQL client. Existing issue tools handle routine
 issue changes. Idle polling must never start a model turn.
 
-A scheduled finding can request a question. An authorized answer can start a
-turn. An agent confirmation permits only the configured public summary.
-It does not establish the external effect. Reconcile uncertain delivery with
-the original system before another attempt. See the
-[receipt contract](plugins/linear/DESIGN.md).
+The unit of work is an existing Linear issue. The agent supplies the
+session title, finding, checklist, progress, result and evidence. An
+authorized Hermes turn can begin without an assignment, a scheduled job or
+a human approval step. The deployment supplies identity grants and disclosure
+policy. The plugin checks identity and shape. Only the source system can
+confirm that the reported work happened.
+
+The originating turn can publish until the agent asks or the designated
+operator intervenes. The plugin verifies the Linear session and sender,
+reserves the message and supplies issue context to a private Hermes turn.
+The turn gets authority only for that issue. The origin cannot race it
+to publish a stale result. Reconcile uncertain delivery with the original
+system before another attempt. See the [receipt contract](plugins/linear/DESIGN.md).
 
 Slack remains a separate Hermes platform. A future handoff must bind the
 originating person, workspace, channel and thread, resume at most once and

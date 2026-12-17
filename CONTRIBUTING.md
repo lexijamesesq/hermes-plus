@@ -14,16 +14,20 @@ Use only synthetic identities and disposable profiles.
 
 | Command | What it proves |
 | --- | --- |
-| `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
+| `make unit` | Working source passes Python unittest discovery, including HTTP loopback, pagination and failure handling. |
+| `make validate` | The pinned Hermes CLI validates the plugin manifest and default registrations. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
 | `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
-| `make verify` | Both local suites and strict type checking pass. |
+| `make verify` | Both local suites, plugin validation and strict type checking pass. |
 | `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
 | `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
 
 Use the standard library’s `unittest` for focused behavior and isolated
 processes for Hermes scenarios that share global registries. Keep external
 services at the HTTP boundary. Exercise real gateway and storage interfaces.
+The restart scenario runs the pinned gateway as the image's unprivileged
+user. It kills the process during a model call, adds a clarification while
+offline and checks that the restarted gateway completes the same issue once.
 Reserve live checks for a disposable, separately authorized environment.
 
 The [checker image](checks/Dockerfile) adds only development tools to the

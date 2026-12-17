@@ -1,0 +1,905 @@
+"""Exercise the installed tools via Hermes, with Linear at the HTTP boundary."""
+
+import asyncio
+import json
+import threading
+from typing import Any
+from pathlib import Path
+from collections.abc import Callable
+from gateway.platform_registry import platform_registry
+from gateway.config import PlatformConfig
+
+from gateway.session_context import clear_session_vars, set_session_vars
+from hermes_cli.lifecycle import invoke_hook
+from hermes_cli.middleware import run_tool_execution_middleware
+from tools.registry import registry
+
+
+async def exercise(
+    case: str,
+    home: Path,
+    endpoint: str,
+    records: list[dict[str, Any]],
+    prompts: list[dict[str, Any]],
+    prompt: Callable[[str], dict[str, Any]],
+) -> None:
+    async def call(
+        operation: str,
+        fields: dict[str, Any],
+        sid: str = "first",
+        actor: str = "owner",
+        message: str = "",
+        mixed: bool = False,
+        live: bool = True,
+        ended: bool = False,
+        stopped: bool = False,
+        during_turn: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        def dispatch() -> dict[str, Any]:
+            tokens = set_session_vars(
+                platform="linearsessions" if message else "slack",
+                user_id=actor,
+                actor_id="" if mixed else actor,
+                chat_id="chat" if message else "private",
+                session_key="room",
+                message_id=message or "origin",
+                session_id=sid,
+            )
+            name = "linear_session_" + operation
+
+            def execute(args: dict[str, Any]) -> Any:
+                return registry.dispatch(name, args, session_id=sid)
+
+            try:
+                invoke_hook("pre_llm_call", session_id=sid, turn_id="turn")
+                if ended:
+                    invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
+                if stopped:
+                    invoke_hook("agent_loop_stopped", session_key="room")
+                raw = (
+                    run_tool_execution_middleware(
+                        name,
+                        fields,
+                        execute,
+                        session_id=sid,
+                        tool_call_id="test-call",
+                        turn_id="turn",
+                    )
+                    if live
+                    else execute(fields)
+                )
+                value = json.loads(raw) if isinstance(raw, str) else raw
+                assert isinstance(value, dict)
+                if during_turn and value.get("accepted"):
+                    during_turn()
+                return value
+            finally:
+                invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
+                clear_session_vars(tokens)
+
+        return await asyncio.to_thread(dispatch)
+
+    def writes() -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in r["variables"]["input"].items() if k != "id"}
+            for r in records
+            if "mutation" in r["query"]
+        ]
+
+    initial = [
+        {"content": "Read backlog", "status": "inProgress"},
+        {"content": "Check age", "status": "pending"},
+    ]
+    start: dict[str, Any] = dict(
+        issue="issue",
+        title="Investigate queue",
+        plan=initial,
+        finding="Queue above threshold",
+    )
+    assert not (await call("start", start, actor="other")).get("accepted")
+    assert not (await call("start", start, mixed=True)).get("accepted")
+    assert not (await call("start", start, live=False)).get("accepted")
+    assert not (await call("start", start, ended=True)).get("accepted")
+    assert not (await call("start", start, stopped=True)).get("accepted")
+    assert not records
+    if case in ("issue-origin-stop", "issue-origin-control"):
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener and await listener.connect()
+        changes: list[str] = []
+        changed = asyncio.Event()
+        proceed = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def change(args: dict[str, Any]) -> str:
+            changes.append(args["when"])
+            return "ok"
+
+        def origin_work() -> None:
+            for when in ("before", "after"):
+                run_tool_execution_middleware(
+                    "write_fixture",
+                    {"when": when},
+                    change,
+                    session_id="first",
+                    turn_id="turn",
+                    tool_call_id=when,
+                )
+                if when == "before":
+                    loop.call_soon_threadsafe(changed.set)
+                    assert proceed.wait(20)
+
+        task = asyncio.create_task(call("start", start, during_turn=origin_work))
+        try:
+            async with asyncio.timeout(15):
+                await changed.wait()
+                assert changes == ["before"]
+                if case == "issue-origin-stop":
+                    stop = prompt("stop")
+                    stop["signal"] = "stop"
+                    prompts.insert(0, stop)
+                    while len(writes()) == 3:
+                        await asyncio.sleep(0.05)
+                    body = writes()[3]["content"]["body"]
+                    assert "Resume" in body and "verification" not in body, body
+            proceed.set()
+            assert (await task).get("accepted")
+            assert changes == (
+                ["before"] if case == "issue-origin-stop" else ["before", "after"]
+            ), "The pickup turn changed the source after Stop"
+            return
+        finally:
+            proceed.set()
+            await listener.disconnect()
+
+    def check_queue() -> None:
+        result = run_tool_execution_middleware(
+            "read_queue",
+            {},
+            lambda args: "pending",
+            session_id="first",
+            turn_id="turn",
+            tool_call_id="read",
+        )
+        assert result == "pending"
+
+    result = await call(
+        "start", start, during_turn=check_queue if case == "issue-question" else None
+    )
+    if case.endswith("-input"):
+        assert bool(result.get("accepted")) == (case != "issue-plan-input")
+        if case == "issue-progress-input":
+            assert not (
+                await call(
+                    "update",
+                    dict(
+                        issue="issue",
+                        revision=1,
+                        plan=initial,
+                        progress="Checking jobs",
+                    ),
+                )
+            ).get("accepted")
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+        contexts: list[dict[str, Any]] = []
+
+        async def receive(event: Any) -> None:
+            contexts.append(json.loads(event.text))
+
+        listener.set_message_handler(receive)
+        stop = prompt("stop")
+        stop["signal"] = "stop"
+        prompts.insert(0, stop)
+        before = len(writes())
+        assert await listener.connect()
+        try:
+            async with asyncio.timeout(14):
+                while len(writes()) == before:
+                    await asyncio.sleep(0.05)
+                assert "Resume" in writes()[-1]["content"]["body"]
+                release_prompt = prompt("resume")
+                release_prompt["content"]["body"] = "Resume"
+                prompts.insert(0, release_prompt)
+                while not contexts:
+                    await asyncio.sleep(0.05)
+                assert contexts[0]["revision"] >= 1 and contexts[0]["issue"] == "issue"
+        finally:
+            await listener.disconnect()
+        return
+    if case == "issue-no-grants":
+        assert not result.get("accepted") and not records
+        return
+    if case in ("issue-read-outage", "issue-access-renewed"):
+        assert not result.get("accepted")
+        assert writes() == [{"issueId": "issue"}]
+        result = await call("start", start)
+    if case in (
+        "issue-denied",
+        "issue-lost-start",
+        "issue-limited-create",
+        "issue-dismissed",
+    ):
+        assert not result.get("accepted")
+        assert not (await call("start", start)).get("accepted")
+        assert writes() == ([] if case == "issue-denied" else [{"issueId": "issue"}])
+        return
+    assert result.get("accepted"), result
+    assert writes() == [
+        {"issueId": "issue"},
+        {"summary": start["title"], "plan": initial},
+        {
+            "agentSessionId": "chat",
+            "content": {"type": "thought", "body": start["finding"]},
+        },
+    ]
+    assert not (await call("start", start, sid="second")).get("accepted")
+    assert (await call("start", start)).get("accepted")
+    assert len(writes()) == 3
+    if case in ("issue-retire", "issue-archive", "issue-refused"):
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+
+        def reads() -> int:
+            return sum("query Read(" in r["query"] for r in records)
+
+        before = reads()
+        assert await listener.connect()
+        try:
+            async with asyncio.timeout(8):
+                while reads() == before:
+                    await asyncio.sleep(0.05)
+            await asyncio.sleep(5.6)
+            assert reads() == before + 1, (
+                "Terminal or refused read repeated at normal cadence"
+            )
+        finally:
+            await listener.disconnect()
+        if case != "issue-refused":
+            assert "closed" in (await call("start", start))["error"].lower()
+            assert reads() == before + 1
+        return
+    if case == "issue-gateway-restart":
+        from gateway_restart import restart
+
+        await restart(home, endpoint, prompts, prompt, writes)
+        return
+    revised = [
+        {"content": "Read backlog", "status": "completed"},
+        {"content": "Check age", "status": "inProgress"},
+    ]
+    progress = dict(
+        issue="issue", plan=revised, progress="Three jobs remain", revision=1
+    )
+    if case in (
+        "issue-resume",
+        "issue-continue",
+        "issue-source",
+        "issue-retry",
+        "issue-effect",
+        "issue-recover",
+        "issue-approval",
+    ):
+        commands: list[str] = []
+        release = threading.Event()
+        committed = threading.Event()
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+        received: list[str] = []
+        resumed: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def post(
+            key: str, body: str, *, stop: bool = False, actor: str = "operator"
+        ) -> None:
+            item = prompt(key)
+            item["content"]["body"] = body
+            item["user"]["id"] = actor
+            item["signal"] = "stop" if stop else None
+            prompts.insert(0, item)
+
+        async def handler(event: Any) -> str | None:
+            if event.text == "/discard" and event.allow_gateway_control:
+                commands.append(event.text)
+                return None
+            if event.text == "/stop" and event.allow_gateway_control:
+                event.accept_interrupt()
+                return None
+            received.append(event.message_id)
+            if event.message_id == "running":
+                assert (
+                    await call(
+                        "update",
+                        progress,
+                        sid="linear",
+                        actor="operator",
+                        message="running",
+                    )
+                ).get("accepted")
+                if case == "issue-approval":
+                    from gateway.relay.egress import declined_send
+
+                    result_card = await adapter.send_exec_approval(
+                        chat_id="chat",
+                        session_key="room",
+                        command="PRIVATE_COMMAND",
+                        request_id="single",
+                    )
+                    entered.set()
+                    assert declined_send(result_card)
+                    return None
+                loop = asyncio.get_running_loop()
+
+                def delayed(args: dict[str, Any]) -> str:
+                    loop.call_soon_threadsafe(entered.set)
+                    if release.wait(25):
+                        committed.set()
+                    return "done"
+
+                try:
+                    if case in (
+                        "issue-effect",
+                        "issue-source",
+                        "issue-continue",
+                        "issue-retry",
+                    ):
+                        dispatched: list[str] = []
+
+                        def spawn_child(args: dict[str, Any]) -> str:
+                            dispatched.append(args["goal"])
+                            return "dispatched"
+
+                        await asyncio.to_thread(
+                            run_tool_execution_middleware,
+                            "delegate_task",
+                            {"goal": "start a background change"},
+                            spawn_child,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="child",
+                        )
+                        assert not dispatched, "A child can outlive the issue turn"
+                        (state,) = [
+                            f
+                            for f in home.rglob("state.json")
+                            if "issue:" in f.read_text()
+                        ]
+                        original = state.read_bytes()
+                        try:
+                            for missing in (True, False):
+                                if missing:
+                                    state.unlink()
+                                else:
+                                    state.write_text("{}")
+                                await asyncio.to_thread(
+                                    run_tool_execution_middleware,
+                                    "write_fixture",
+                                    {"goal": "untracked write"},
+                                    spawn_child,
+                                    session_id="linear",
+                                    turn_id="turn",
+                                    tool_call_id="lost-record",
+                                )
+                                assert not dispatched, (
+                                    "Missing issue allowed an untracked write"
+                                )
+                        finally:
+                            state.write_bytes(original)
+                        await asyncio.to_thread(
+                            run_tool_execution_middleware,
+                            "write_fixture",
+                            {},
+                            delayed,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="counter",
+                        )
+                    else:
+                        entered.set()
+                        await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            else:
+                context = json.loads(event.text)
+                if case in (
+                    "issue-effect",
+                    "issue-source",
+                    "issue-continue",
+                    "issue-retry",
+                ):
+                    effects = []
+
+                    async def submit(operation: str, **args: Any) -> dict[str, Any]:
+                        return await call(
+                            operation,
+                            dict(issue="issue", revision=context["revision"], **args),
+                            sid="linear",
+                            actor="operator",
+                            message=event.message_id,
+                        )
+
+                    done = dict(
+                        plan=[dict(step, status="completed") for step in revised],
+                        result="One change",
+                        evidence="One entry in audit log",
+                    )
+                    if event.message_id == "resume":
+                        assert not (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
+                    assert not (
+                        await submit("complete", **dict(done, evidence=""))
+                    ).get("accepted")
+
+                    def attempt(args: dict[str, Any]) -> str:
+                        effects.append("replayed")
+                        return json.dumps(
+                            {"success": True, "entries": int(committed.is_set())}
+                            if case in ("issue-source", "issue-continue")
+                            else {"success": False, "error": "log unavailable"}
+                        )
+
+                    run_tool_execution_middleware(
+                        "write_fixture",
+                        {},
+                        attempt,
+                        session_id="linear",
+                        turn_id="turn",
+                        tool_call_id="stale",
+                    )
+                    if event.message_id == "go":
+                        assert len(effects) == 1
+                        await resumed.put(context)
+                        return None
+                    assert not effects
+                    if event.message_id == "confirmed":
+                        assert (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
+                    assert not (await submit("complete", **done)).get("accepted")
+
+                    assert "verify" in context["recovery"].lower()
+                    run_tool_execution_middleware(
+                        "read_fixture",
+                        {},
+                        attempt,
+                        session_id="linear",
+                        turn_id="turn",
+                        tool_call_id="read",
+                    )
+                    assert len(effects) == 1
+                    if case == "issue-continue":
+                        assert (
+                            await submit(
+                                "update",
+                                plan=revised,
+                                progress="Change confirmed in the log",
+                            )
+                        ).get("accepted")
+                        run_tool_execution_middleware(
+                            "write_fixture",
+                            {},
+                            attempt,
+                            session_id="linear",
+                            turn_id="turn",
+                            tool_call_id="next-step",
+                        )
+                        assert len(effects) == 2
+                        await resumed.put(context)
+                        return None
+                    if case == "issue-source":
+                        assert (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
+                    assert not (await submit("complete", **done)).get("accepted")
+                    assert (
+                        await submit(
+                            "ask", question="Can you confirm the audit log entry?"
+                        )
+                    ).get("accepted")
+                    await resumed.put(context)
+                    return None
+                result = await call(
+                    "update",
+                    dict(
+                        progress,
+                        revision=context["revision"],
+                        progress="Checking overdue jobs",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+                assert result.get("accepted"), result
+                await resumed.put(context)
+            return None
+
+        async def notice(after: int) -> str:
+            async with asyncio.timeout(13):
+                while len(writes()) <= after:
+                    await asyncio.sleep(0.05)
+            activity = writes()[after]["content"]
+            assert activity["type"] == (
+                "response"
+                if after == 5 and case not in ("issue-recover", "issue-approval")
+                else "elicitation"
+            )
+            return str(activity["body"])
+
+        def platform() -> Any:
+            result = platform_registry.create_adapter(
+                "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+            )
+            assert result
+            result.set_message_handler(handler)
+            return result
+
+        adapter = platform()
+        post("running", "Check west first")
+        assert await adapter.connect()
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            if case == "issue-approval":
+                body = await notice(5)
+                assert (
+                    "approval" in body
+                    and "Resume" in body
+                    and "PRIVATE_COMMAND" not in str(writes())
+                )
+                assert received == ["running"]
+                return
+            if case == "issue-recover":
+                await adapter.disconnect()
+                await adapter.cancel_background_tasks()
+                post("stale", "Resume")
+                adapter = platform()
+                assert await adapter.connect()
+                # Hermes still owns the conversation during command cleanup.
+                # Delivering into that busy window can replace the authorized event.
+                complete = adapter.on_processing_complete
+                handle = adapter.handle_message
+                draining = asyncio.Event()
+                overlap = []
+
+                async def slow_cleanup(event: Any, outcome: Any) -> None:
+                    await complete(event, outcome)
+                    if event.text == "/discard":
+                        draining.set()
+                        await asyncio.sleep(0.5)
+                        draining.clear()
+
+                async def observe(event: Any) -> None:
+                    if draining.is_set():
+                        overlap.append(event.message_id)
+                    await handle(event)
+
+                adapter.on_processing_complete = slow_cleanup
+                adapter.handle_message = observe
+                assert "Resume" in await notice(5)
+                assert commands == [] and received == ["running"]
+                post("correction", "Only count overdue jobs")
+                post("resume", "Resume")
+                resumed_context = await asyncio.wait_for(resumed.get(), 12)
+                assert not overlap, "Delivered into a busy recovery command"
+                assert "Only count overdue jobs" in resumed_context["instruction"]
+                assert commands == ["/discard"] and len(received) == 2
+                return
+            post("stop", "Stop", stop=True)
+            await asyncio.wait_for(cancelled.wait(), 12)
+            status = await notice(5)
+            if case in (
+                "issue-effect",
+                "issue-source",
+                "issue-continue",
+                "issue-retry",
+            ):
+                release.set()
+                assert await asyncio.to_thread(committed.wait, 2)
+                assert "Stop requested" in status and "verification" in status, status
+                post("resume", "Resume")
+                review = await asyncio.wait_for(resumed.get(), 12)
+                (action,) = review["interrupted"]
+                assert (
+                    action["tool"] == "write_fixture" and action["step"] == "Check age"
+                )
+                assert "started" in action
+                assert "verification" in (await notice(6)).lower()
+                await adapter.disconnect()
+                adapter = platform()
+                assert await adapter.connect()
+                post("retry", "Resume")
+                await asyncio.wait_for(resumed.get(), 12)
+                if case == "issue-continue":
+                    assert writes()[-1]["content"]["type"] == "thought"
+                    return
+                if case == "issue-source":
+                    assert writes()[-1]["content"]["type"] == "response"
+                    return
+                question = writes()[-1]
+                assert question["signal"] == "select"
+                assert [o["value"] for o in question["signalMetadata"]["options"]] == [
+                    "It finished with the change",
+                    "It finished without the change",
+                    "Not sure",
+                ]
+                if case == "issue-retry":
+                    for key, choice in (
+                        ("absent", "It finished without the change"),
+                        ("maybe", "Not sure"),
+                        ("go", "Retry the action"),
+                    ):
+                        post(key, choice)
+                        await asyncio.wait_for(resumed.get(), 12)
+                        if key != "go":
+                            assert (
+                                writes()[-1]["signalMetadata"]["options"][0]["value"]
+                                == "Retry the action"
+                            )
+                    return
+                post("unsure", "Verified")
+                await asyncio.wait_for(resumed.get(), 12)
+                post("unclear", "Not sure")
+                await asyncio.wait_for(resumed.get(), 12)
+                post("confirmed", "It finished with the change")
+                await asyncio.wait_for(resumed.get(), 12)
+                assert received == [
+                    "running",
+                    "resume",
+                    "retry",
+                    "unsure",
+                    "unclear",
+                    "confirmed",
+                ]
+                return
+            assert "Resume" in status
+        finally:
+            release.set()
+            await adapter.disconnect()
+        post("other", "Resume", actor="stranger")
+        post("ordinary", "Resume and skip checks")
+        adapter = platform()
+        assert await adapter.connect()
+        try:
+            assert "Resume" in await notice(6)
+            assert received == ["running"]
+            post("resume", "  rEsUmE  ")
+            data = await asyncio.wait_for(resumed.get(), 12)
+            assert (
+                "Check west first" in str(data["history"])
+                and "skip checks" not in data["instruction"]
+            )
+            assert "Resume and skip checks" in str(data["history"])
+            assert data["revision"] == 2
+            assert (
+                await call(
+                    "update",
+                    dict(progress, revision=2),
+                    sid="linear",
+                    actor="operator",
+                    message="resume",
+                )
+            ).get("accepted") is False
+            assert received == ["running", "resume"]
+        finally:
+            await adapter.disconnect()
+        return
+    if case in ("issue-question", "issue-direction"):
+        adapter = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert adapter is not None, "No path from an operator reply to the issue"
+        seen: list[str] = []
+        events: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+        revision = 2 if case == "issue-question" else 1
+
+        queued: asyncio.Queue[Any] = asyncio.Queue()
+        restoring = case == "issue-question"
+
+        async def answer(event: Any) -> str | None:
+            if restoring:
+                await queued.put(event)
+                return None
+            seen.append(event.message_id)
+            body = event.text
+            context = json.loads(body)
+            if event.message_id == "answer":
+                response = await call(
+                    "update",
+                    dict(
+                        progress,
+                        revision=context["revision"],
+                        progress="Checking west region",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+            else:
+                # Both decisions matter. The other region has overdue work,
+                # and one west job is still inside its deadline.
+                jobs = [("east", True), ("west", False)]
+                region = next(
+                    row["operator"].split()[1]
+                    for row in context["history"]
+                    if "operator" in row
+                )
+                overdue_only = context["instruction"] == "Only overdue jobs"
+                count = sum(
+                    1
+                    for site, late in jobs
+                    if site == region and (late or not overdue_only)
+                )
+                response = await call(
+                    "complete",
+                    dict(
+                        issue="issue",
+                        revision=context["revision"],
+                        plan=[dict(step, status="completed") for step in revised],
+                        result=f"{region} queue checked",
+                        evidence=f"Overdue jobs in {region}: {count}",
+                    ),
+                    sid="linear",
+                    actor="operator",
+                    message=event.message_id,
+                )
+            await events.put((body, response))
+            return "PRIVATE_MODEL_TEXT"
+
+        adapter.set_message_handler(answer)
+        query = dict(issue="issue", revision=1, question="Which region?")
+        assert not (await call("ask", query)).get("accepted"), (
+            "Question sent without a listener"
+        )
+        if case == "issue-question":
+            assert await adapter.connect()
+            assert (await call("ask", query)).get("accepted")
+            assert writes()[-1]["content"] == {
+                "type": "elicitation",
+                "body": "Which region?",
+            }
+            assert not (await call("update", dict(progress, revision=2))).get(
+                "accepted"
+            )
+        wrong = prompt("outsider")
+        wrong["user"]["id"] = "stranger"
+        first = prompt("answer")
+        first["content"]["body"] = "Check west only"
+        prompts.extend([wrong, first, first])
+        if case == "issue-direction":
+            assert not (
+                await call("update", dict(progress, progress="Checking west region"))
+            ).get("accepted")
+            assert await adapter.connect()
+        assert not (
+            await call(
+                "update",
+                dict(progress, revision=revision),
+                sid="linear",
+                actor="operator",
+                message="answer",
+            )
+        ).get("accepted")
+        try:
+            if restoring:
+                replay = await asyncio.wait_for(queued.get(), 12)
+                restoring = False
+                await adapter.handle_message(replay)
+            body, response = await asyncio.wait_for(events.get(), 12)
+            assert "recovery" not in json.loads(body), (
+                "A finished queue read triggered verification"
+            )
+            assert response.get("accepted"), response
+            assert (
+                response["revision"] == revision + 1
+                and writes()[-1]["content"]["body"] == "Checking west region"
+            ), response
+            assert (
+                "Check west only" in body
+                and start["finding"] in body
+                and "PRIVATE_ANSWER" not in body
+            )
+            if case == "issue-question":
+                assert "Which region?" in body
+            assert not (
+                await call("update", dict(progress, revision=revision + 1))
+            ).get("accepted")
+            next_prompt = prompt("clarify")
+            next_prompt["content"]["body"] = "Only overdue jobs"
+            prompts.insert(0, next_prompt)
+            body, response = await asyncio.wait_for(events.get(), 12)
+            assert response.get("accepted"), response
+            assert all(
+                value in body
+                for value in (
+                    "Only overdue jobs",
+                    "Checking west region",
+                    "Check west only",
+                    start["finding"],
+                )
+            )
+            assert seen == ["answer", "clarify"]
+            assert writes()[-1]["content"] == dict(
+                type="response", body="west queue checked\n\nOverdue jobs in west: 0"
+            )
+            assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
+            assert "PRIVATE_MODEL_TEXT" not in json.dumps(records)
+        finally:
+            await adapter.disconnect()
+        return
+    assert not (await call("update", progress, sid="second")).get("accepted")
+    assert (await call("update", progress)).get("accepted")
+    assert (await call("update", progress)).get("accepted")
+    assert not (await call("update", dict(progress, progress="Stale"))).get("accepted")
+    assert writes()[3:] == [
+        {"plan": revised},
+        {
+            "agentSessionId": "chat",
+            "content": {"type": "thought", "body": progress["progress"]},
+        },
+    ]
+    final = [dict(step, status="completed") for step in revised]
+    done: dict[str, Any] = dict(
+        issue="issue",
+        plan=final,
+        result="No stuck jobs",
+        evidence="Oldest job is 12 seconds old",
+        revision=2,
+    )
+    assert not (await call("complete", dict(done, evidence="  "))).get("accepted")
+    assert not (await call("complete", dict(done, plan=revised))).get("accepted")
+    assert not (await call("complete", dict(done, evidence="\u200b"))).get("accepted")
+    canceled = [dict(step, status="canceled") for step in revised]
+    assert not (await call("complete", dict(done, plan=canceled))).get("accepted")
+    unrelated = [dict(content="Unrelated task", status="completed")]
+    assert not (await call("complete", dict(done, plan=unrelated))).get("accepted")
+    assert len(writes()) == 5
+    if case in ("issue-stop", "issue-reply", "issue-false-match"):
+        for _ in range(2):
+            assert not (await call("complete", done)).get("accepted")
+        assert len(writes()) == (7 if case == "issue-false-match" else 6)
+        return
+    if case == "issue-receipt-outage":
+        for _ in range(2):
+            assert not (await call("complete", done)).get("accepted")
+        assert len(writes()) == 7
+    if case == "issue-read-receipt":
+        assert not (await call("complete", done)).get("accepted")
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener and await listener.connect()
+        try:
+            async with asyncio.timeout(8):
+                while not any("query CheckActivity" in r["query"] for r in records):
+                    await asyncio.sleep(0.05)
+                while True:
+                    reply = await call("complete", done)
+                    if reply.get("accepted"):
+                        assert reply.get("replayed")
+                        break
+                    await asyncio.sleep(0.05)
+        finally:
+            await listener.disconnect()
+    if case.startswith("issue-lost"):
+        assert not (await call("complete", done)).get("accepted")
+    assert (await call("complete", done)).get("accepted")
+    assert (await call("complete", done)).get("accepted")
+    assert writes()[5:] == [
+        {"plan": final},
+        {
+            "agentSessionId": "chat",
+            "content": {
+                "type": "response",
+                "body": done["result"] + "\n\n" + done["evidence"],
+            },
+        },
+    ]
+    assert not (await call("update", dict(progress, revision=3))).get("accepted")
+    assert len(writes()) == 7
+    assert "private" not in json.dumps(records)
+    assert "completed" in (await call("start", start))["error"].lower()

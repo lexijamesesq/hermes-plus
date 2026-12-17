@@ -2,8 +2,20 @@ name: linear
 label: Linear sessions
 kind: platform
 version: "0.1.0"
-description: Run a bounded Linear issue conversation from a scheduled Hermes turn.
+description: Publish agent-led issue work from an authorized Hermes turn.
 requires_env:
   - name: LINEAR_AGENT_TOKEN
     description: Short-lived Linear agent access token
     password: true
+provides_tools:
+  - linear_session_start
+  - linear_session_ask
+  - linear_session_update
+  - linear_session_complete
+provides_middleware:
+  - tool_execution
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+  - agent_loop_stopped

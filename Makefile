@@ -10,14 +10,17 @@ RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privi
 
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 
-.PHONY: verify unit installed package consumer typecheck
-verify: unit installed typecheck
+.PHONY: verify unit installed package consumer typecheck validate
+verify: unit validate installed typecheck
+
+validate:
+	$(RUN) $(SOURCE) --user hermes $(HERMES) -m hermes_cli.main plugins validate /work/plugins/linear
 
 unit:
 	$(RUN) $(SOURCE) --env PYTHONPATH=/work/plugins $(HERMES) -m unittest discover -s tests -v
 
 installed:
-	$(RUN) $(SOURCE) --env PYTHONPATH=/opt/hermes $(HERMES) tests/installed.py
+	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/installed.py
 
 # Package only committed plugin files. A consumer has no source checkout.
 package:
@@ -27,12 +30,9 @@ package:
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
-	set -e; for scenario in gateway lost-completion-chain notice-offline notice-retry; do \
-		echo "Testing packaged plugin: $$scenario"; \
-		$(RUN) --env PYTHONPATH=/opt/hermes \
-			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
-			$(HERMES) tests/installed.py "$$scenario" /work/linear.tar.gz; \
-	done
+	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
+		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+		$(HERMES) tests/installed.py --archive /work/linear.tar.gz
 
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \
