@@ -5,6 +5,7 @@ import json
 from typing import Any
 
 from gateway.session_context import clear_session_vars, set_session_vars
+from hermes_cli.lifecycle import invoke_hook
 from hermes_cli.middleware import run_tool_execution_middleware
 from tools.registry import registry
 
@@ -19,6 +20,8 @@ async def exercise(
         actor: str = "owner",
         mixed: bool = False,
         live: bool = True,
+        ended: bool = False,
+        stopped: bool = False,
     ) -> dict[str, Any]:
         def dispatch() -> dict[str, Any]:
             tokens = set_session_vars(
@@ -26,6 +29,7 @@ async def exercise(
                 user_id=actor,
                 actor_id="" if mixed else actor,
                 chat_id="private",
+                session_key="room",
                 message_id="origin",
                 session_id=sid,
             )
@@ -35,6 +39,11 @@ async def exercise(
                 return registry.dispatch(name, args, session_id=sid)
 
             try:
+                invoke_hook("pre_llm_call", session_id=sid, turn_id="turn")
+                if ended:
+                    invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
+                if stopped:
+                    invoke_hook("agent_loop_stopped", session_key="room")
                 raw = (
                     run_tool_execution_middleware(
                         name,
@@ -51,6 +60,7 @@ async def exercise(
                 assert isinstance(value, dict)
                 return value
             finally:
+                invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
                 clear_session_vars(tokens)
 
         return await asyncio.to_thread(dispatch)
@@ -75,6 +85,8 @@ async def exercise(
     assert not (await call("start", start, actor="other")).get("accepted")
     assert not (await call("start", start, mixed=True)).get("accepted")
     assert not (await call("start", start, live=False)).get("accepted")
+    assert not (await call("start", start, ended=True)).get("accepted")
+    assert not (await call("start", start, stopped=True)).get("accepted")
     assert not records
     result = await call("start", start)
     if case == "issue-no-grants":
@@ -132,6 +144,8 @@ async def exercise(
     assert not (await call("complete", dict(done, evidence="\u200b"))).get("accepted")
     canceled = [dict(step, status="canceled") for step in revised]
     assert not (await call("complete", dict(done, plan=canceled))).get("accepted")
+    unrelated = [dict(content="Unrelated task", status="completed")]
+    assert not (await call("complete", dict(done, plan=unrelated))).get("accepted")
     assert len(writes()) == 5
     if case in ("issue-stop", "issue-reply", "issue-false-match"):
         for _ in range(2):

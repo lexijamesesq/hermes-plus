@@ -14,3 +14,8 @@ provides_tools:
   - linear_session_confirm
 provides_middleware:
   - tool_execution
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+  - agent_loop_stopped

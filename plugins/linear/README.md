@@ -43,7 +43,8 @@ Hermes runs the work locally. The agent decides which issue-safe text to send.
    progress and full revised plan when something meaningful changes.
 3. Verify the outcome in its source system. Call `linear_session_complete`
    with the issue, revision, final plan, result and checkable evidence.
-   Finish or cancel every step and complete at least one.
+   Keep the last published steps in order. Finish or cancel every step and
+   complete at least one. Publish changes to the steps in an update first.
 
 Stay in the original Hermes session. After a lost reply, retry the identical
 call to check recorded progress. An uncertain session creation requires

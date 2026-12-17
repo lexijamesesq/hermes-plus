@@ -6,7 +6,7 @@ import json
 import unicodedata
 from collections.abc import Callable
 from uuid import uuid4
-from threading import Event
+from threading import Event, Lock
 from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -155,6 +155,9 @@ async def submit(
             or saved.get("revision") != change.revision
         ):
             return reject("Check issue state before continuing")
+        checklist = digest([content for content, _ in change.steps])
+        if change.final and saved.get("checklist") != checklist:
+            return reject("Revise the checklist in a progress update before completing")
         token = text(get_scoped_secret("LINEAR_AGENT_TOKEN"))
         async with aiohttp.ClientSession() as http:
             api = Linear(http)
@@ -234,15 +237,43 @@ async def submit(
                     change.body,
                     activity_id=saved["activity"],
                 )
+            saved["checklist"] = checklist
             saved["revision"] = change.revision + 1
             checkpoint("done" if change.final else "open")
             return json.dumps({"accepted": True, "revision": saved["revision"]})
 
 
 def register_work(ctx: "PluginContext") -> None:
+    from gateway.session_context import get_session_env
+
+    # Only retain live turn identifiers. A tool can outlive its caller.
+    turns: dict[str, tuple[str, str]] = {}
+    guard = Lock()
+
+    def begin(session_id: str, turn_id: str, **_: Any) -> None:
+        if session_id and turn_id:
+            with guard:
+                turns[session_id] = (turn_id, get_session_env("HERMES_SESSION_KEY"))
+
+    def finish(session_id: str, turn_id: str, **_: Any) -> None:
+        with guard:
+            if session_id in turns and turns[session_id][0] == turn_id:
+                del turns[session_id]
+
+    def interrupt(session_key: str, **_: Any) -> None:
+        with guard:
+            for sid, (_, key) in list(turns.items()):
+                if key == session_key:
+                    del turns[sid]
+
+    ctx.register_hook("pre_llm_call", begin)
+    ctx.register_hook("post_llm_call", finish)
+    ctx.register_hook("on_session_end", finish)
+    ctx.register_hook("agent_loop_stopped", interrupt)
+
     # A copied session context alone outlives its turn. Only a matching
     # invocation from Hermes can consume this one-use authorization.
-    invocation: ContextVar[tuple[str, Event] | None] = ContextVar(
+    invocation: ContextVar[tuple[str, Callable[[], bool]] | None] = ContextVar(
         "linear_call", default=None
     )
 
@@ -252,12 +283,22 @@ def register_work(ctx: "PluginContext") -> None:
         next_call: Callable[[], Any],
         session_id: str = "",
         tool_call_id: str = "",
+        turn_id: str = "",
         **_: Any,
     ) -> Any:
         if not tool_call_id or not tool_name.startswith("linear_session_"):
             return next_call()
         ended = Event()
-        token = invocation.set((digest([session_id, tool_name, args]), ended))
+
+        def current() -> bool:
+            with guard:
+                return (
+                    not ended.is_set()
+                    and session_id in turns
+                    and turns[session_id][0] == turn_id
+                )
+
+        token = invocation.set((digest([session_id, tool_name, args]), current))
         try:
             return next_call()
         finally:
@@ -273,7 +314,7 @@ def register_work(ctx: "PluginContext") -> None:
                 invocation.set(None)
                 if (
                     not permit
-                    or permit[1].is_set()
+                    or not permit[1]()
                     or permit[0] != digest([session_id, name, args])
                 ):
                     return reject("Use a current Hermes tool call")
@@ -283,7 +324,7 @@ def register_work(ctx: "PluginContext") -> None:
                     ctx,
                     owner,
                     change,
-                    lambda: not permit[1].is_set() and origin(ctx, session_id) == owner,
+                    lambda: permit[1]() and origin(ctx, session_id) == owner,
                 )
             except (ValueError, KeyError, TypeError):
                 return reject("Check the current turn, grants and work fields")
