@@ -16,8 +16,8 @@ See the [design and recovery notes](DESIGN.md).
 ## Agent-led work
 
 The installed tests use these settings with synthetic identities. The host
-also needs the `linear-work` toolset on the originating platform and a scoped
-`LINEAR_AGENT_TOKEN` for the Linear app user. Use one gateway per dedicated profile.
+also needs the `linear-work` toolset on the originating platform and credentials
+for the Linear app user. Use one gateway per dedicated profile.
 
 ```yaml
 plugins:
@@ -37,6 +37,27 @@ platforms:
 platform_toolsets:
   linearsessions: [linear-work]
 ```
+
+By default the plugin reads a scoped `LINEAR_AGENT_TOKEN`. To supply rotating
+credentials, set `credential_provider` under `settings` to the name of one
+trusted Python entry point installed in the gateway environment. For example,
+a provider package can declare this in its `pyproject.toml`.
+
+```toml
+[project.entry-points."hermes_plus.linear_credentials"]
+example = "example_auth:token"
+```
+
+The plugin calls `token(rejected: str | None) -> str` on a worker thread.
+The provider owns credential lookup, caching, expiry and replacement. Use
+bounded timeouts and keep the same app identity and scopes. The plugin stops
+waiting after 25 seconds. It cannot kill a blocked provider thread. Late
+results are discarded. On failure the listener backs off for a minute per
+issue, which can delay Stop. Restart the gateway if the provider hangs. After HTTP 401,
+the next lookup receives the rejected token and must return a different one
+or raise. The plugin checks authority again before continuing. It never
+replays a write to renew access. A missing, ambiguous or failing provider
+blocks access even when a static token exists. Restart after changing providers.
 
 Set `LINEARSESSIONS_ALLOWED_USERS` to the same single human UUID as
 `operator`. The listener needs that exact grant. A question requires

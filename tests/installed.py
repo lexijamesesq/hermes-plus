@@ -47,12 +47,72 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             },
         }
     }
+    if case.startswith("issue-provider") or case in (
+        "issue-origin-control",
+        "issue-origin-outage",
+    ):
+        config["plugins"]["entries"]["linear"]["settings"]["credential_provider"] = (
+            "sample"
+        )
+        if case != "issue-provider-missing":
+            del os.environ["LINEAR_AGENT_TOKEN"]
+            sys.path.insert(0, str(home))
+            dist = home / "sample-1.dist-info"
+            dist.mkdir()
+            (dist / "entry_points.txt").write_text(
+                "[hermes_plus.linear_credentials]\nsample = sample:token\n"
+            )
+            (home / "sample.py").write_text("""
+import asyncio
+import time
+slow = False
+def delay():
+    global slow
+    slow = True
+current = "first"
+failures = 0
+offline = False
+def set_offline():
+    global offline
+    offline = True
+def token(rejected=None):
+    global current, failures
+    if slow:
+        time.sleep(31)
+    if offline:
+        failures += 1
+        raise RuntimeError("private failure")
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        if rejected == current:
+            current = "replacement"
+        return current
+    raise AssertionError("Provider would block the gateway")
+""")
     if case == "issue-no-grants":
         del config["plugins"]["entries"]["linear"]["settings"]["origins"]
     (home / "config.yaml").write_text(json.dumps(config))
     from hermes_cli.plugins import discover_plugins
 
     discover_plugins()
+    if case == "issue-provider-missing":
+        from hermes_cli.config import platform_manifest_secret_envs
+
+        assert "LINEAR_AGENT_TOKEN" in platform_manifest_secret_envs(home)
+        from hermes_cli.plugins_manifest import (
+            parse_manifest_file,
+            validate_config_schema,
+        )
+
+        directory = home / "plugins/linear"
+        manifest = parse_manifest_file(directory / "plugin.yaml", directory, "user", "")
+        assert manifest
+        settings = config["plugins"]["entries"]["linear"]["settings"]
+        assert not validate_config_schema("linear", manifest.config_schema, settings)
+        assert validate_config_schema(
+            "linear", manifest.config_schema, dict(settings, credential_provider=42)
+        )
 
     records: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []
@@ -61,6 +121,13 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
         body = await request.json()
         records.append(body)
         query = body["query"]
+        if case in ("issue-provider", "issue-provider-write"):
+            auth = request.headers["Authorization"]
+            if auth == "Bearer first":
+                if case == "issue-provider" or "mutation Start" in query:
+                    return web.Response(status=401)
+            else:
+                assert auth == "Bearer replacement"
         owner: dict[str, Any] = {
             "id": "app",
             "organization": {"id": "workspace"},
@@ -192,6 +259,10 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             data = {"agentActivityCreate": {"success": True}}
         else:
             listening = sum(r["query"] == query for r in records) > 2
+            if case == "issue-provider-renew" and listening:
+                if request.headers["Authorization"] == "Bearer first":
+                    return web.Response(status=401)
+                assert request.headers["Authorization"] == "Bearer replacement"
             if (
                 case.startswith("issue-controls-")
                 and case != "issue-controls-disconnect"
@@ -278,6 +349,11 @@ if __name__ == "__main__":
     import sys
 
     cases = (
+        "issue-provider",
+        "issue-provider-write",
+        "issue-provider-missing",
+        "issue-provider-renew",
+        "issue-provider-timeout",
         "issue-work",
         "issue-direction",
         "issue-resume",
@@ -294,6 +370,7 @@ if __name__ == "__main__":
         "issue-controls-restored",
         "issue-controls-disconnect",
         "issue-origin-control",
+        "issue-origin-outage",
         "issue-effect",
         "issue-source",
         "issue-continue",

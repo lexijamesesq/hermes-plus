@@ -2,7 +2,7 @@
 
 import time
 from math import ceil
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -149,7 +149,13 @@ class RateLimit:
 
 
 class Linear:
-    def __init__(self, session: ClientSession, budget: RateLimit | None = None):
+    def __init__(
+        self,
+        session: ClientSession,
+        budget: RateLimit | None = None,
+        reject: Callable[[str], None] | None = None,
+    ):
+        self.reject = reject
         self.session = session
         self.requests = 0
         self.budget = budget or RateLimit()
@@ -169,6 +175,8 @@ class Linear:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=10),
             ) as response:
+                if response.status == 401 and self.reject:
+                    self.reject(token)
                 if response.status == 429:
                     raise self.budget.throttle(response.headers)
                 if response.status in (401, 403) and query in (READ, VERIFY):

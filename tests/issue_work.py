@@ -102,6 +102,63 @@ async def exercise(
     assert not (await call("start", start, ended=True)).get("accepted")
     assert not (await call("start", start, stopped=True)).get("accepted")
     assert not records
+    if case in ("issue-provider-renew", "issue-provider-timeout"):
+        from importlib import import_module
+        from unittest import TestCase
+
+        assert (await call("start", start)).get("accepted")
+        stop = prompt("stop")
+        stop["signal"] = "stop"
+        prompts.insert(0, stop)
+        if case == "issue-provider-timeout":
+            import_module("sample").delay()
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+        try:
+            with TestCase().assertLogs(level="ERROR") as logs:
+                assert await listener.connect()
+                async with asyncio.timeout(29):
+                    while not any("Backing off" in msg for msg in logs.output):
+                        await asyncio.sleep(0.05)
+            assert len(writes()) == 3
+        finally:
+            await listener.disconnect()
+        if case == "issue-provider-timeout":
+            await asyncio.sleep(7)
+            assert listener.listening.credentials.current == "", (
+                "Late token became active"
+            )
+            assert len(writes()) == 3
+            return
+        # Reconnect with a fresh adapter instead of sleeping through refusal backoff.
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener and await listener.connect()
+        try:
+            async with asyncio.timeout(5):
+                while len(writes()) == 3:
+                    await asyncio.sleep(0.05)
+            assert len(writes()) == 4 and "Resume" in writes()[-1]["content"]["body"]
+        finally:
+            await listener.disconnect()
+        return
+    if case.startswith("issue-provider"):
+        assert not (await call("start", start)).get("accepted")
+        if case == "issue-provider-missing":
+            assert not records
+        elif case == "issue-provider-write":
+            assert len(writes()) == 1
+            assert not (await call("start", start)).get("accepted")
+            assert len(writes()) == 1
+        else:
+            assert len(records) == 1 and not writes()
+            assert (await call("start", start)).get("accepted")
+            assert "query Verify" in records[1]["query"]
+            assert len(writes()) == 3
+        return
     if case.startswith(("issue-origin-", "issue-controls-")):
         listener = platform_registry.create_adapter(
             "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
@@ -177,6 +234,15 @@ async def exercise(
                             while len(writes()) == 3:
                                 await asyncio.sleep(0.05)
                         assert "Resume" in writes()[3]["content"]["body"]
+                elif case == "issue-origin-outage":
+                    from importlib import import_module
+
+                    provider = import_module("sample")
+                    provider.set_offline()
+                    while not provider.failures:
+                        await asyncio.sleep(0.05)
+                    await asyncio.sleep(5.5)
+                    assert provider.failures == 1, "Provider retried without backoff"
                 elif case == "issue-controls-disconnect":
                     await listener.disconnect()
                 elif case.startswith("issue-controls-"):
