@@ -58,7 +58,7 @@ def can_connect(store: "PluginState") -> bool:
 
 
 def register(ctx: "PluginContext") -> None:
-    if ctx.get_config("origins") is not None:
+    if ctx.get_config("origins") is not None or ctx.get_config("issue") is None:
         from .work import register_work
 
         register_work(ctx)

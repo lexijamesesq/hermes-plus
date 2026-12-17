@@ -10,8 +10,11 @@ RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privi
 
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 
-.PHONY: verify unit installed package consumer typecheck
-verify: unit installed typecheck
+.PHONY: verify unit installed package consumer typecheck validate
+verify: unit validate installed typecheck
+
+validate:
+	$(RUN) $(SOURCE) --user hermes $(HERMES) -m hermes_cli.main plugins validate /work/plugins/linear
 
 unit:
 	$(RUN) $(SOURCE) --env PYTHONPATH=/work/plugins $(HERMES) -m unittest discover -s tests -v

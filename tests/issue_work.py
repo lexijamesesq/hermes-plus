@@ -77,6 +77,9 @@ async def exercise(
     assert not (await call("start", start, live=False)).get("accepted")
     assert not records
     result = await call("start", start)
+    if case == "issue-no-grants":
+        assert not result.get("accepted") and not records
+        return
     if case == "issue-read-outage":
         assert not result.get("accepted")
         assert writes() == [{"issueId": "issue"}]

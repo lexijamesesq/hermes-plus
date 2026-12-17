@@ -71,6 +71,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             "operator": "operator",
             "origins": {"slack": ["owner"]},
         }
+    if case == "issue-no-grants":
+        del config["plugins"]["entries"]["linear"]["settings"]["origins"]
     (home / "config.yaml").write_text(json.dumps(config))
     from hermes_cli.plugins import discover_plugins
     from tools.registry import registry
@@ -1582,6 +1584,7 @@ if __name__ == "__main__":
 
     cases = (
         "issue-work",
+        "issue-no-grants",
         "issue-read-outage",
         "issue-stop",
         "issue-reply",

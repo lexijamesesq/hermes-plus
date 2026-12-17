@@ -7,3 +7,10 @@ requires_env:
   - name: LINEAR_AGENT_TOKEN
     description: Short-lived Linear agent access token
     password: true
+provides_tools:
+  - linear_session_start
+  - linear_session_update
+  - linear_session_complete
+  - linear_session_confirm
+provides_middleware:
+  - tool_execution

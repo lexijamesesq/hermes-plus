@@ -15,9 +15,10 @@ Use only synthetic identities and disposable profiles.
 | Command | What it proves |
 | --- | --- |
 | `make unit` | Working source passes Python unittest discovery, including HTTP loopback, SQLite contention and process interruption. |
+| `make validate` | The pinned Hermes CLI validates the plugin manifest and default registrations. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
 | `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
-| `make verify` | Both local suites and strict type checking pass. |
+| `make verify` | Both local suites, plugin validation and strict type checking pass. |
 | `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
 | `make consumer` | The committed package installs without a source mount and completes a simulated gateway conversation. |
 
