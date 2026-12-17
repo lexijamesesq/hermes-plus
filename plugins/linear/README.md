@@ -81,7 +81,9 @@ A missing credential or failed recheck during work places it under manual
 review. While idle, the adapter checks for a restored credential after a
 missing token or an HTTP 401 or 403 on a read. If access is still missing or
 refused after two minutes, the adapter requests review. A verified dismissal
-or archive ends the session quietly when cancellation succeeds.
+or archive ends an ordinary wait quietly when cancellation succeeds.
+If a write is uncertain, closure alone cannot settle it. A matching final
+result can still settle the handoff. Other closed cases require review.
 Incomplete verification reads before work starts back off. A confirmed identity mismatch or
 archived issue ends the request before session creation.
 
@@ -130,7 +132,10 @@ This check cannot restart work. A missing session ID cannot be recovered by gues
 conversation belongs to this request. A rate limit on opening a session
 does not delay the independent notice. The adapter saves the provider's
 retry delay in seconds across restarts. Local deadlines and the access
-grace period can expire while Linear requests are blocked.
+grace period can expire while Linear requests are blocked. If a single
+provider delay exceeds five minutes during an uncertain publication, the
+adapter requests review without waiting out the delay or contacting Linear
+early.
 
 ### When automatic recovery cannot decide
 
@@ -138,7 +143,9 @@ The running adapter uses `hermes send` with the configured recovery target.
 The message contains a fixed explanation and the checks
 to make. It excludes the user's answer, model output, errors and tokens.
 The adapter retries failed or skipped delivery every five minutes, including
-after restart. A reported delivery ends retries. A crash between sending and
+after restart when it can persist the retry time. If a write fails, the
+running process keeps the timer or delivery receipt in memory and retries
+receipt persistence. A reported delivery ends retries. A crash between sending and
 recording success can duplicate a notice. Delivery does not prove a person
 read it. This path needs a running adapter, readable profile state and a
 working independent destination. A host outage or failure to load the plugin

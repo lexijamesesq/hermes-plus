@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_state import PluginState
 
 log = logging.getLogger(__name__)
+MAX_RECOVERY_WAIT = 300
 # Hermes wraps failures to parse the existing state during set() in RuntimeError.
 STATE_ERRORS = (OSError, ValueError, RuntimeError)
 
@@ -120,14 +121,8 @@ class Sessions(BasePlatformAdapter):
                     return
                 if self.store.get("notice_sent") is True:
                     return
-                # A local alert never calls Linear. Its scheduler stays independent.
-                if isinstance(run, dict) and run.get("phase") in (
-                    "opening",
-                    "needs_review",
-                    "refused",
-                ):
-                    delay = 30
-                delay = max(delay, 30)
+                # Readback records govern provider calls independently of local checks.
+                delay = 30
                 if valid_record(run) and run["deadline"] > time.time():
                     delay = min(delay, max(0, run["deadline"] - time.time()))
                 await asyncio.sleep(delay)
@@ -251,11 +246,21 @@ class Sessions(BasePlatformAdapter):
             except BlockingIOError:
                 return
             guard = self.cancellation
+            if guard.warned and guard.pending is None:
+                try:
+                    self.store.set("notice_sent", True)
+                    guard.warned = False
+                except STATE_ERRORS:
+                    log.error(
+                        "Unable to persist recovery delivery. Retrying the receipt."
+                    )
+                return
             if guard.pending is not None:
                 try:
                     self.store.set("run", guard.pending)
                     if guard.warned:
                         self.store.set("notice_sent", True)
+                        guard.warned = False
                     elif time.monotonic() < guard.retry_at:
                         self.store.set(
                             "notice_after",
@@ -293,7 +298,7 @@ class Sessions(BasePlatformAdapter):
                         await self.interrupt_turn()
                     else:
                         await self.hold(run)
-                await notify(self.store, self.recovery_target, phase)
+                await notify(self.store, self.recovery_target, phase, guard)
                 return
             try:
                 await self.advance()
@@ -319,9 +324,7 @@ class Sessions(BasePlatformAdapter):
                         and pending.get("phase") != "opening"
                     ):
                         try:
-                            self.store.set(
-                                "provider_after", time.time() + error.retry_delay()
-                            )
+                            self.defer_provider(pending, error.retry_delay())
                         except STATE_ERRORS:
                             await self.hold(pending)
                             return
@@ -331,7 +334,21 @@ class Sessions(BasePlatformAdapter):
                 "needs_review",
                 "refused",
             ):
-                await notify(self.store, self.recovery_target, held["phase"])
+                await notify(self.store, self.recovery_target, held["phase"], guard)
+
+    def defer_provider(self, pending: Record, wait: int) -> None:
+        phase = pending.get("phase")
+        if phase in ("planning", "asking", "completing", "finishing"):
+            self.store.set(
+                "readback",
+                {
+                    "phase": phase,
+                    "next": time.time() + wait,
+                    "count": 3 if wait > MAX_RECOVERY_WAIT else 0,
+                },
+            )
+        else:
+            self.store.set("provider_after", time.time() + wait)
 
     def provider_delayed(self) -> bool:
         after = self.store.get("provider_after")
@@ -344,7 +361,11 @@ class Sessions(BasePlatformAdapter):
             now = time.time()
             first = self.store.get("access_lost")
             if first is None:
-                self.store.set("access_lost", now)
+                try:
+                    self.store.set("access_lost", now)
+                except STATE_ERRORS:
+                    await self.hold(pending)
+                    return True
                 return False
             if isinstance(first, (int, float)) and 0 <= now - first < 120:
                 return False
@@ -386,8 +407,9 @@ class Sessions(BasePlatformAdapter):
             if await self.reconcile_write(run):
                 return True
         except SessionClosed:
-            await self.hold(run, stopped=True)
-            return True
+            # Withdrawal does not prove what happened to an earlier publication.
+            await self.hold(run)
+            return False
         except ProtocolError as error:
             delay = error.retry_delay()
         # A verified plan can lead to a new, independently uncertain publication.
@@ -402,10 +424,16 @@ class Sessions(BasePlatformAdapter):
             count = 0
         else:
             count = min(count + 1, 3)
-        self.store.set(
-            "readback",
-            {"phase": next_phase, "count": count, "next": time.time() + delay},
-        )
+        if delay > MAX_RECOVERY_WAIT:
+            count = 3
+        try:
+            self.store.set(
+                "readback",
+                {"phase": next_phase, "count": count, "next": time.time() + delay},
+            )
+        except STATE_ERRORS:
+            await self.hold(current if valid_record(current) else run)
+            return False
         return count < 3
 
     async def reconcile_write(self, run: Record) -> bool:
@@ -549,7 +577,15 @@ class Sessions(BasePlatformAdapter):
                 )
 
             if self.store.get("access_lost") is not None:
-                self.store.set("access_lost", None)
+                current = self.store.get("run")
+                if valid_record(current) and current.get("phase") in (
+                    "waiting",
+                    "working",
+                ):
+                    try:
+                        self.store.set("access_lost", None)
+                    except STATE_ERRORS:
+                        await self.hold(current)
 
     async def start_conversation(
         self, api: Linear, token: str, request: Record

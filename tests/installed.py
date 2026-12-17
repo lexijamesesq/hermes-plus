@@ -190,14 +190,20 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 and sum("query Readback" in r["query"] for r in records) <= 3
             ):
                 return web.Response(status=503)
+            if case == "lost-result-limited":
+                return web.Response(status=429, headers={"Retry-After": "3600"})
             question = body["variables"]["kind"] == "elicitation"
             data = {
                 "agentSession": {
                     "id": "chat",
                     "issue": {"id": "issue"},
                     "appUser": owner,
-                    "dismissedAt": None,
-                    "archivedAt": None,
+                    "dismissedAt": "2026-01-01T00:00:00Z"
+                    if case == "lost-result-closed"
+                    else None,
+                    "archivedAt": "2026-01-01T00:00:00Z"
+                    if case == "lost-result-archived"
+                    else None,
                     "activities": {
                         "nodes": [
                             {
@@ -208,7 +214,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                                 else None,
                                 "user": {
                                     "id": "other"
-                                    if case == "lost-result-foreign"
+                                    if case
+                                    in {"lost-result-foreign", "lost-result-archived"}
                                     else "app"
                                 },
                                 "content": {
@@ -419,13 +426,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 limit = {
                     "limited-create": 60,
                     "limited-create-storage": 60,
-                    "limited-plan": 86401,
+                    "limited-plan": 60,
                     "limited-plan-storage": 60,
                     "limited-access": 155,
                 }[case]
                 real_sleep = asyncio.sleep
                 elapsed = 0.0
 
+                faults = []
                 if case.endswith("-storage"):
                     persist = adapter.store.set
 
@@ -435,9 +443,10 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                             if case == "limited-plan-storage"
                             else "agentSessionCreateOnIssue"
                         )
-                        if elapsed == 0 and any(
+                        if elapsed <= 30 and any(
                             operation in row["query"] for row in records
                         ):
+                            faults.append(name)
                             raise OSError("PRIVATE_DISK")
                         persist(name, value)
 
@@ -464,7 +473,11 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     assert adapter.listener is not None
                     await asyncio.wait_for(adapter.listener, timeout=5)
                 await adapter.disconnect()
-                assert len(notices) == 1
+                assert len(notices) == 1 and not adapter.has_fatal_error
+                if case.endswith("-storage"):
+                    assert faults
+                    await make().poll()
+                    assert len(notices) == 1
                 assert (
                     len(records)
                     == {
@@ -658,6 +671,21 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     message_id="untrusted",
                 )
                 await adapter.disconnect()
+                return
+            if case in {"access-storage", "access-clear-storage"}:
+                del os.environ["LINEAR_AGENT_TOKEN"]
+                if case == "access-clear-storage":
+                    await adapter.poll()
+                    os.environ["LINEAR_AGENT_TOKEN"] = "synthetic"
+                with patch.object(
+                    adapter.store, "set", side_effect=OSError("PRIVATE_DISK")
+                ) as failed:
+                    await adapter.poll()
+                    assert failed.called
+                await adapter.poll()
+                await adapter.disconnect()
+                await make().poll()
+                assert not delivered and len(notices) == 1 and "storage" in notices[0]
                 return
             if case.startswith("access-"):
                 import time
@@ -1052,6 +1080,21 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 fresh = make()
                 await fresh.poll()
                 await fresh.poll()
+                if case in {
+                    "lost-result-closed",
+                    "lost-result-archived",
+                    "lost-result-limited",
+                }:
+                    assert (
+                        len(delivered) == 1
+                        and json.dumps(records).count("Sample verified.") == 1
+                    )
+                    assert sum("query Readback" in r["query"] for r in records) == 1
+                    if case == "lost-result-closed":
+                        assert fresh.store.get("run")["phase"] == "done" and not notices
+                    else:
+                        assert len(notices) == 1
+                    return
                 if case == "lost-completion-chain":
                     import time
 
@@ -1243,6 +1286,11 @@ if __name__ == "__main__":
         "limited-plan-storage",
         "limited-access",
         "lost-result-backoff",
+        "access-storage",
+        "access-clear-storage",
+        "lost-result-closed",
+        "lost-result-archived",
+        "lost-result-limited",
         "lost-result-outage",
         "lost-result-outage-restart",
         "lost-result-hold-expired",

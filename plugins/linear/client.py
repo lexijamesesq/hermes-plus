@@ -90,7 +90,7 @@ class SessionClosed(ProtocolError):
     """The verified session was dismissed or archived."""
 
 
-def _check_status(record: dict[str, Any]) -> None:
+def _closed(record: dict[str, Any]) -> bool:
     closed = False
     for stamp in (record["dismissedAt"], record["archivedAt"]):
         if stamp is None:
@@ -102,8 +102,7 @@ def _check_status(record: dict[str, Any]) -> None:
         if parsed.tzinfo is None:
             raise ProtocolError("Missing session time zone")
         closed = True
-    if closed:
-        raise SessionClosed("Linear session closed")
+    return closed
 
 
 class Linear:
@@ -224,7 +223,9 @@ class Linear:
             )
             if not scoped:
                 return False
-            _check_status(record)
+            closed = _closed(record)
+            if closed and (plan_status is not None or kind != "response"):
+                raise SessionClosed("Session closed during publication")
             if plan_status is not None:
                 plan = record["plan"]
                 return (
@@ -233,7 +234,7 @@ class Linear:
                     and plan.get("entries")
                     == [{"content": body, "status": plan_status}]
                 )
-            return (
+            matches = (
                 len(nodes) == 1
                 and nodes[0]["archivedAt"] is None
                 and nodes[0]["ephemeral"] is False
@@ -242,6 +243,9 @@ class Linear:
                 and nodes[0]["content"]["__typename"] == expected
                 and nodes[0]["content"]["body"] == body
             )
+            if closed and not matches:
+                raise SessionClosed("Final result unverified on closed session")
+            return matches
         except (TypeError, KeyError):
             raise ProtocolError("Incomplete activity readback") from None
 
@@ -283,7 +287,8 @@ class Linear:
                     or owner["organization"]["id"] != workspace
                 ):
                     raise ProtocolError("Conversation is no longer active or in scope")
-                _check_status(record)
+                if _closed(record):
+                    raise SessionClosed("Linear session closed")
                 activities = record["activities"]
                 nodes = activities["nodes"]
                 if not isinstance(nodes, list):
