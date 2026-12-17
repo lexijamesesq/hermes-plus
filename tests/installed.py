@@ -67,6 +67,9 @@ import asyncio
 current = "first"
 failures = 0
 offline = False
+def set_offline():
+    global offline
+    offline = True
 def token(rejected=None):
     global current, failures
     if offline:
@@ -86,6 +89,10 @@ def token(rejected=None):
     from hermes_cli.plugins import discover_plugins
 
     discover_plugins()
+    if case == "issue-provider-missing":
+        from hermes_cli.config import platform_manifest_secret_envs
+
+        assert "LINEAR_AGENT_TOKEN" in platform_manifest_secret_envs(home)
 
     records: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []

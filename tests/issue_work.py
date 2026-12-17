@@ -195,7 +195,7 @@ async def exercise(
                     from importlib import import_module
 
                     provider = import_module("sample")
-                    provider.offline = True
+                    provider.set_offline()
                     while not provider.failures:
                         await asyncio.sleep(0.05)
                     await asyncio.sleep(5.5)
