@@ -208,6 +208,10 @@ async def exercise(
                         result="One change",
                         evidence="One entry in audit log",
                     )
+                    if event.message_id == "resume":
+                        assert not (await submit("complete", **done)).get("accepted")
+                        await resumed.put(context)
+                        return None
                     if event.message_id == "verified":
                         assert (await submit("complete", **done)).get("accepted")
                         await resumed.put(context)
@@ -304,12 +308,18 @@ async def exercise(
                 assert "Stop requested" in status and "verification" in status, status
                 post("resume", "Resume")
                 await asyncio.wait_for(resumed.get(), 12)
+                assert "verification" in (await notice(6)).lower()
+                await adapter.disconnect()
+                adapter = platform()
+                assert await adapter.connect()
+                post("retry", "Resume")
+                await asyncio.wait_for(resumed.get(), 12)
                 assert "Verified" in str(writes()[-1])
                 post("unsure", "I don't know")
                 await asyncio.wait_for(resumed.get(), 12)
                 post("verified", "Verified")
                 await asyncio.wait_for(resumed.get(), 12)
-                assert received == ["running", "resume", "unsure", "verified"]
+                assert received == ["running", "resume", "retry", "unsure", "verified"]
                 return
             assert "Resume" in status
         finally:

@@ -397,9 +397,12 @@ class Steering(BasePlatformAdapter):
         lost = sid not in self.active and (
             saved.get("running") or saved.get("reserved")
         )
-        if (not replies and not saved.get("notice") and not lost) or get_scoped_secret(
-            "LINEAR_AGENT_TOKEN"
-        ) != token:
+        if (
+            not replies
+            and not saved.get("notice")
+            and not saved.get("incomplete_review")
+            and not lost
+        ) or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return
         with (store.data_dir / key).open("ab") as lock:
             try:
@@ -413,6 +416,15 @@ class Steering(BasePlatformAdapter):
                 await self.stop_issue(api, token, key, saved, replies, bool(lost))
                 return
             if sid in self.active:
+                return
+            if saved.pop("incomplete_review", False):
+                await self.notify(
+                    api,
+                    token,
+                    key,
+                    saved,
+                    "Verification ended without a decision. The action remains blocked. Send Resume by itself to retry verification.",
+                )
                 return
             if saved.get("notice"):
                 receipt = saved["notice"]
@@ -494,6 +506,7 @@ class Steering(BasePlatformAdapter):
         stop_id = replies[0].id
         saved.update(phase="stopped", stop_id=stop_id, seen=[])
         saved.pop("held", None)
+        saved.pop("incomplete_review", None)
         if not lost:
             saved.pop("reserved", None)
         store.set(key, saved)
@@ -580,6 +593,10 @@ class Steering(BasePlatformAdapter):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     saved = store.get(key)
                     if saved.get("running") == mark.message:
+                        if mark.review and saved["phase"] == "open":
+                            saved.update(
+                                phase="stopped", uncertain=True, incomplete_review=True
+                            )
                         saved.pop("running")
                         saved.pop("effect", None)
                         store.set(key, saved)
