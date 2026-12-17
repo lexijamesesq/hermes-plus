@@ -998,7 +998,8 @@ class Steering(BasePlatformAdapter):
                 self.listening.invalidate(key)
                 self.pending[key] = None
                 self.wake.set()
-                return SendResult(success=True)
+            # An unrelated issue needs no retry from the provider.
+            return SendResult(success=True)
         return SendResult(success=False, error=PRIVATE, error_kind="forbidden")
 
     async def get_chat_info(self, chat_id: str) -> dict[str, str]:

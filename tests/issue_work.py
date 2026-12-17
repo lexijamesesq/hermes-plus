@@ -162,6 +162,11 @@ async def exercise(
                     prompts.insert(0, stop)
                     before = len(records)
                     assert not (await listener.send("chat", "issue")).success
+                    assert (await listener.send("wake", "untracked")).success
+                    await asyncio.sleep(0.1)
+                    assert len(records) == before, (
+                        "A wake created work for an unknown issue"
+                    )
                     assert (await listener.send("wake", "issue")).success
                     if case.endswith("refused"):
                         await asyncio.sleep(1)

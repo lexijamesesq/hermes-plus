@@ -101,7 +101,8 @@ prompt: "{agentSession.issue.id}"
 ```
 
 The route sends an issue ID to the listener without starting a model turn.
-It suspends new changes for that issue until the listener checks Linear.
+The listener ignores unknown issues and acknowledges delivery. For a known
+issue it suspends new changes until it checks Linear, even for a late event.
 Only the verified session can supply instructions. A wake cannot override
 provider backoff. The listener still checks for missed messages because
 a duplicate delivery can be acknowledged even after the first attempt failed.
@@ -125,9 +126,11 @@ The listener aims to check active work every five seconds. Each round
 includes up to two due idle issues. These become eligible after ten seconds
 without webhooks or one minute with them. A larger backlog takes longer.
 For larger batches the listener allows one second per request, including
-time spent waiting for Linear. In offline tests eight open issues with one
-page each and 900 ms reads could continue. Slower reads or more open
-issues, including dormant ones, sometimes blocked healthy work.
+time spent waiting for Linear. In offline tests starting eight turns
+together with one page each and 900 ms reads briefly blocked healthy
+changes during the first five seconds. Work then continued. With webhooks
+off, Stop on an idle issue could take 18 seconds to appear. A lost webhook
+can delay an idle reply by a minute or longer with a backlog.
 Long histories, slow responses and provider limits can delay checks. If the control check
 expires, work waits for a fresh read. A refused read backs off for that
 issue. Rate limits apply across the app user's requests in this gateway.
