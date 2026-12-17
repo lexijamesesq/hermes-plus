@@ -149,6 +149,8 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 }
             }
         elif "agentSessionUpdate" in query:
+            if case == "issue-ended-pickup":
+                return web.Response(status=503)
             if case in ("issue-plan-input", "issue-progress-input"):
                 count = sum("agentSessionUpdate" in row["query"] for row in records)
                 if count == (1 if case == "issue-plan-input" else 2):
@@ -300,6 +302,7 @@ if __name__ == "__main__":
         "issue-refused",
         "issue-retry",
         "issue-gateway-restart",
+        "issue-ended-pickup",
         "issue-plan-input",
         "issue-progress-input",
         "issue-notice-input",

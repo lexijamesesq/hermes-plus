@@ -145,6 +145,14 @@ A disabled gateway cannot deliver its own alerts.
 
 ### Stop and recovery
 
+If the turn that picked up the issue ends during a checklist update,
+Hermes checks the plan in Linear and asks whether to continue in the
+same session. A pending Stop or other instruction takes priority.
+This check requires a saved session ID. A missing progress post or
+an interrupted update from a later Linear reply can still leave the
+session quiet. Check the issue before continuing. Do not start a
+second session to replace an uncertain one.
+
 When the listener sees Stop, the plugin blocks further issue publications
 and ordinary tool calls in the turn that picked up the issue. The plugin
 also requests interruption of any private issue turn. It leaves later turns
