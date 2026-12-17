@@ -1588,6 +1588,7 @@ if __name__ == "__main__":
         "issue-direction",
         "issue-resume",
         "issue-effect",
+        "issue-approval",
         "issue-recover",
         "issue-question",
         "issue-no-grants",

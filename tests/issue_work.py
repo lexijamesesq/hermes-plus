@@ -128,7 +128,7 @@ async def exercise(
     progress = dict(
         issue="issue", plan=revised, progress="Three jobs remain", revision=1
     )
-    if case in ("issue-resume", "issue-effect", "issue-recover"):
+    if case in ("issue-resume", "issue-effect", "issue-recover", "issue-approval"):
         commands: list[str] = []
         release = threading.Event()
         committed = threading.Event()
@@ -164,6 +164,18 @@ async def exercise(
                         message="running",
                     )
                 ).get("accepted")
+                if case == "issue-approval":
+                    from gateway.relay.egress import declined_send
+
+                    result_card = await adapter.send_exec_approval(
+                        chat_id="chat",
+                        session_key="room",
+                        command="PRIVATE_COMMAND",
+                        request_id="single",
+                    )
+                    entered.set()
+                    assert declined_send(result_card)
+                    return None
                 loop = asyncio.get_running_loop()
 
                 def delayed(args: dict[str, Any]) -> str:
@@ -285,6 +297,15 @@ async def exercise(
         assert await adapter.connect()
         try:
             await asyncio.wait_for(entered.wait(), 10)
+            if case == "issue-approval":
+                body = await notice(5)
+                assert (
+                    "approval" in body
+                    and "Resume" in body
+                    and "PRIVATE_COMMAND" not in str(writes())
+                )
+                assert received == ["running"]
+                return
             if case == "issue-recover":
                 await adapter.disconnect()
                 await adapter.cancel_background_tasks()

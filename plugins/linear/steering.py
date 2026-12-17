@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret
-from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult, ExecApprovalPrompt
 from gateway.platforms.event import MessageEvent
 
 from . import PLATFORM, can_connect
@@ -53,6 +53,7 @@ class Admission:
     live: bool = True
     started: bool = False
     review: bool = False
+    approval_declined: bool = False
     event: MessageEvent | None = None
 
 
@@ -400,7 +401,7 @@ class Steering(BasePlatformAdapter):
         if (
             not replies
             and not saved.get("notice")
-            and not saved.get("incomplete_review")
+            and not saved.get("blocked")
             and not lost
         ) or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return
@@ -417,13 +418,20 @@ class Steering(BasePlatformAdapter):
                 return
             if sid in self.active:
                 return
-            if saved.pop("incomplete_review", False):
+            if reason := saved.pop("blocked", None):
                 await self.notify(
                     api,
                     token,
                     key,
                     saved,
-                    "Verification ended without a decision. The action remains blocked. Send Resume by itself to retry verification.",
+                    "Verification ended without a decision. The action remains blocked. Send Resume by itself to retry verification."
+                    if reason == "verification"
+                    else "Hermes declined a command approval request because this conversation cannot handle approvals. "
+                    + (
+                        "Send Resume by itself for verification only. Check any earlier actions before choosing a different approach."
+                        if saved.get("uncertain")
+                        else "Send a different approach and then Resume by itself."
+                    ),
                 )
                 return
             if saved.get("notice"):
@@ -506,7 +514,7 @@ class Steering(BasePlatformAdapter):
         stop_id = replies[0].id
         saved.update(phase="stopped", stop_id=stop_id, seen=[])
         saved.pop("held", None)
-        saved.pop("incomplete_review", None)
+        saved.pop("blocked", None)
         if not lost:
             saved.pop("reserved", None)
         store.set(key, saved)
@@ -593,13 +601,29 @@ class Steering(BasePlatformAdapter):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     saved = store.get(key)
                     if saved.get("running") == mark.message:
-                        if mark.review and saved["phase"] == "open":
+                        if (mark.review or mark.approval_declined) and saved[
+                            "phase"
+                        ] == "open":
                             saved.update(
-                                phase="stopped", uncertain=True, incomplete_review=True
+                                phase="stopped",
+                                uncertain=bool(mark.review or saved.get("effect")),
+                                blocked="verification" if mark.review else "approval",
                             )
                         saved.pop("running")
                         saved.pop("effect", None)
                         store.set(key, saved)
+
+    async def _send_exec_approval_prompt(
+        self, prompt: ExecApprovalPrompt
+    ) -> SendResult:
+        # A delivery failure would retry as plain text and leave Hermes waiting.
+        # Decline this destination so the gateway settles the original request.
+        mark = self.active.get(prompt.chat_id)
+        if mark and mark.live:
+            mark.approval_declined = True
+        return SendResult(
+            success=False, error=PRIVATE, raw_response={"code": "egress_declined"}
+        )
 
     async def send(
         self,

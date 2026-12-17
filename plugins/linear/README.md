@@ -101,6 +101,11 @@ that lost turn in the dedicated conversation and deliver held instructions.
 Hermes can release queued messages during discard. Keep this conversation
 exclusive to the plugin.
 
+Hermes command approvals stay private. The adapter declines the request
+so the agent can choose a permitted alternative. If the turn ends with
+the issue still open, the listener explains the blocker and how to resume.
+A Linear reply cannot approve a command.
+
 Use an isolated test profile. The middleware covers calls routed through
 it. It cannot contain arbitrary host code. Uncertain session creation,
 unconfirmed notices and prolonged service outages may require manual
