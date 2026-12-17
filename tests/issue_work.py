@@ -18,6 +18,7 @@ from tools.registry import registry
 async def exercise(
     case: str,
     home: Path,
+    endpoint: str,
     records: list[dict[str, Any]],
     prompts: list[dict[str, Any]],
     prompt: Callable[[str], dict[str, Any]],
@@ -123,6 +124,11 @@ async def exercise(
     assert not (await call("start", start, sid="second")).get("accepted")
     assert (await call("start", start)).get("accepted")
     assert len(writes()) == 3
+    if case == "issue-gateway-restart":
+        from gateway_restart import restart
+
+        await restart(home, endpoint, prompts, prompt, writes)
+        return
     revised = [
         {"content": "Read backlog", "status": "completed"},
         {"content": "Check age", "status": "inProgress"},

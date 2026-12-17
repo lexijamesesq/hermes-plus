@@ -25,6 +25,9 @@ Use only synthetic identities and disposable profiles.
 Use the standard library’s `unittest` for focused behavior and isolated
 processes for Hermes scenarios that share global registries. Keep external
 services at the HTTP boundary. Exercise real gateway and storage interfaces.
+The restart scenario runs the pinned gateway as the image's unprivileged
+user. It kills the process during a model call, adds a clarification while
+offline and checks that the restarted gateway completes the same issue once.
 Reserve live checks for a disposable, separately authorized environment.
 
 The [checker image](checks/Dockerfile) adds only development tools to the

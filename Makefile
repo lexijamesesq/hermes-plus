@@ -20,7 +20,7 @@ unit:
 	$(RUN) $(SOURCE) --env PYTHONPATH=/work/plugins $(HERMES) -m unittest discover -s tests -v
 
 installed:
-	$(RUN) $(SOURCE) --env PYTHONPATH=/opt/hermes $(HERMES) tests/installed.py
+	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/installed.py
 
 # Package only committed plugin files. A consumer has no source checkout.
 package:
@@ -30,9 +30,9 @@ package:
 		--prefix= -o dist/linear.tar.gz HEAD plugins/linear
 
 consumer: package
-	set -e; for scenario in issue-work issue-question issue-direction issue-resume issue-effect issue-approval issue-recover issue-read-receipt issue-lost-result gateway lost-completion-chain notice-offline notice-retry; do \
+	set -e; for scenario in issue-work issue-question issue-direction issue-resume issue-effect issue-gateway-restart issue-approval issue-recover issue-read-receipt issue-lost-result gateway lost-completion-chain notice-offline notice-retry; do \
 		echo "Testing packaged plugin: $$scenario"; \
-		$(RUN) --env PYTHONPATH=/opt/hermes \
+		$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
 			$(HERMES) tests/installed.py "$$scenario" /work/linear.tar.gz; \
 	done

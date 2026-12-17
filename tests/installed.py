@@ -473,7 +473,14 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
             if case.startswith("issue-"):
                 from issue_work import exercise
 
-                await exercise(case, home, records, prompts, prompt)
+                await exercise(
+                    case,
+                    home,
+                    str(server.make_url("/graphql")),
+                    records,
+                    prompts,
+                    prompt,
+                )
                 return
             adapter = make()
             assert not tool("start", platform="slack"), "unexpected non-scheduled start"
@@ -1588,6 +1595,7 @@ if __name__ == "__main__":
         "issue-direction",
         "issue-resume",
         "issue-effect",
+        "issue-gateway-restart",
         "issue-approval",
         "issue-recover",
         "issue-question",
@@ -1706,7 +1714,11 @@ if __name__ == "__main__":
         raise SystemExit("Run without optimization so assertions execute")
     if len(sys.argv) == 1:
         for case in cases:
-            subprocess.run([sys.executable, __file__, case], check=True, timeout=40)
+            subprocess.run(
+                [sys.executable, __file__, case],
+                check=True,
+                timeout=130 if case == "issue-gateway-restart" else 40,
+            )
             print(f"{case} passed", flush=True)
     elif sys.argv[1] in cases and len(sys.argv) in (2, 3):
         archive = Path(sys.argv[2]) if len(sys.argv) == 3 else None
