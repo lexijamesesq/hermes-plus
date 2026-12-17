@@ -17,7 +17,7 @@ See the [design and recovery notes](DESIGN.md).
 
 The installed tests use these settings with synthetic identities. The host
 also needs the `linear-work` toolset on the originating platform and a scoped
-`LINEAR_AGENT_TOKEN` for the Linear app user. Use a dedicated profile.
+`LINEAR_AGENT_TOKEN` for the Linear app user. Use one gateway per dedicated profile.
 
 ```yaml
 plugins:
@@ -45,6 +45,12 @@ to the private turn through the deployment's tool policy. Grant tools
 that finish with the turn. Exclude detached jobs and arbitrary execution.
 Issue turns reject `delegate_task` because Hermes can run the
 child independently after the parent turn ends.
+
+Review the actual tools in a new private turn. On the pinned version,
+Hermes can enable new plugin toolsets even when absent from
+`platform_toolsets`. Save the platform selection with `hermes tools` so
+Hermes records the reviewed sets in `known_plugin_toolsets`. Recheck after
+installing plugins. Keep unrelated credentials out of this profile.
 
 Grant only trusted IDs on each platform. A grant covers every accessible
 issue in the configured workspace. Keep private material out of tool inputs.
@@ -108,6 +114,11 @@ delivers choices as ordinary replies, so identical typed text has the
 same effect. A clear answer permits a report. The answering turn remains
 read-only outside Linear. Never take an answer as permission to repeat an
 action.
+
+If the gateway connects with unfinished pickup work and no private turn,
+it asks for direction on the issue once. No model runs until a reply.
+An outstanding tool limits that reply to verification. The plugin never
+discards the original conversation.
 
 After a lost tool response, retry the identical call to check recorded
 progress. The listener checks pending activity against Linear before

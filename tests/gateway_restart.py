@@ -157,20 +157,27 @@ async def restart(
             platform_toolsets=dict(linearsessions=["linear-work"]),
         )
         path.write_text(json.dumps(config))
-        send("first", "Check west")
         async with gateway(home, endpoint):
+            # The issue is open in another process. No Linear turn exists to discard.
+            async with asyncio.timeout(20):
+                while len(writes()) == 3:
+                    await asyncio.sleep(0.1)
+            notice = writes()[3]["content"]
+            assert not turns and notice["type"] == "elicitation"
+            assert "reply" in notice["body"].lower() and "discard" not in notice["body"]
+            send("first", "Check west")
             await started.wait()
             assert "Check west" in turns[0]
         interrupted.set()
         send("correction", "Overdue jobs only")
         async with gateway(home, endpoint):
-            while len(writes()) == 3:
+            while len(writes()) == 4:
                 assert len(turns) == 1, (
                     "The gateway replayed a lost turn without consent"
                 )
                 await asyncio.sleep(0.1)
             assert len(turns) == 1
-            assert "Resume" in writes()[3]["content"]["body"]
+            assert "Resume" in writes()[4]["content"]["body"]
             send("release", "Resume")
             await accepted.wait()
             assert (
@@ -179,6 +186,6 @@ async def restart(
                 and "Queue above threshold" in turns[1]
             )
             assert [
-                row["content"]["body"] for row in writes()[4:] if "content" in row
+                row["content"]["body"] for row in writes()[5:] if "content" in row
             ] == ["Checked Overdue jobs only\n\nQueue depth is zero"]
             assert "PRIVATE_OUTPUT" not in str(writes())

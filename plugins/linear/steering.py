@@ -20,7 +20,7 @@ from gateway.platforms.event import MessageEvent
 
 from . import PLATFORM, can_connect
 from .client import OUTCOMES, Linear, Prompt, ProtocolError
-from .work import Change, Pickup, confirm, digest, text
+from .work import GATEWAY_RUN, Change, Pickup, confirm, digest, text
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -468,8 +468,14 @@ class Steering(BasePlatformAdapter):
         lost = sid not in self.active and (
             saved.get("running") or saved.get("reserved")
         )
+        unattended = (
+            saved["phase"] == "open"
+            and not saved.get("message")
+            and saved.get("pickup") not in (None, GATEWAY_RUN)
+        )
         if (
             not replies
+            and not unattended
             and not saved.get("notice")
             and not saved.get("blocked")
             and not lost
@@ -524,6 +530,23 @@ class Steering(BasePlatformAdapter):
                 store.set(key, saved)
                 if not replies:
                     return
+            if unattended and not replies:
+                # No private turn exists to discard. An authorized reply can
+                # supply direction, including when the origin had a pending tool.
+                saved.pop("pickup")
+                await self.notify(
+                    api,
+                    token,
+                    key,
+                    saved,
+                    "Hermes connected with this issue still open. "
+                    + (
+                        "An action may still be running. Reply here to verify it before continuing."
+                        if saved.get("effect")
+                        else "Reply here to continue the work."
+                    ),
+                )
+                return
             if lost:
                 if not await self.recover(api, token, key, saved, replies):
                     return

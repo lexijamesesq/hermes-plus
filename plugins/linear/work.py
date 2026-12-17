@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
 
 
+# One gateway per profile. A new process cannot inherit an origin turn.
+GATEWAY_RUN = str(uuid4())
+
+
 def digest(value: object) -> str:
     data = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
@@ -267,6 +271,8 @@ async def submit(
 
             if not active() or get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
                 return reject("Credential changed during verification")
+            if not mark:
+                saved["pickup"] = GATEWAY_RUN
             saved["stamp"] = stamp
             if phase == "new":
                 checkpoint("opening")
