@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .state import Cancellation, valid_record
+from .state import Cancellation, read_state, valid_record
 from .notice import validate_target
 
 if TYPE_CHECKING:
@@ -50,8 +50,8 @@ def can_connect(store: "PluginState") -> bool:
     if get_scoped_secret("LINEAR_AGENT_TOKEN"):
         return True
     try:
-        return bool(store.get("run") or store.get("request"))
-    except (OSError, RuntimeError, ValueError):
+        return bool(read_state(store, "run") or read_state(store, "request"))
+    except OSError:
         # Let the listener report unreadable state and wait for recovery.
         # No provider request is possible without a credential.
         return True

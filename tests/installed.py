@@ -872,7 +872,25 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                     prompts.insert(0, prompt("stop", True))
                 if case == "gateway-edit":
                     prompts[0]["content"]["body"] = "PRIVATE_EDIT"
-                if case == "gateway-fleeting":
+                if case == "gateway-shutdown-corrupt":
+                    path = adapter.store.path
+                    saved = path.read_bytes()
+                    path.write_text("PRIVATE_BROKEN_SHUTDOWN")
+                    try:
+                        await adapter.disconnect()
+                    finally:
+                        path.write_bytes(saved)
+                    assert not tool(
+                        "confirm",
+                        platform="linearsessions",
+                        chat_id="chat",
+                        user_id="operator",
+                        message_id="answer",
+                    )
+                    await make().poll()
+                    assert adapter.store.get("run")["phase"] == "needs_review"
+                    assert len(notices) == 1 and "storage" in notices[0]
+                elif case == "gateway-fleeting":
                     path = adapter.store.path
                     saved = path.read_bytes()
                     real_get = adapter.store.get
@@ -1146,6 +1164,67 @@ async def run(home: Path, case: str, *, archive: Path | None = None) -> None:
                 if case == "recover-stop":
                     prompts.insert(0, prompt("stop", True))
                 adapter = make()
+            if case.startswith("settle-"):
+                import sqlite3
+                from contextlib import closing
+
+                failed = []
+                save = adapter.store.set
+
+                def fail_done(key: str, value: object) -> None:
+                    if (
+                        key == "run"
+                        and isinstance(value, dict)
+                        and value.get("phase") == "done"
+                        and not failed
+                    ):
+                        failed.append(key)
+                        raise OSError("PRIVATE_DISK")
+                    save(key, value)
+
+                ledger_file = adapter.store.data_dir / "receipts.sqlite3"
+                if case == "settle-ledger":
+                    with closing(sqlite3.connect(ledger_file)) as db:
+                        db.execute(
+                            "CREATE TRIGGER outage BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT,'PRIVATE_DISK'); END"
+                        )
+                else:
+                    patches.enter_context(
+                        patch.object(adapter.store, "set", side_effect=fail_done)
+                    )
+                original_sleep = asyncio.sleep
+
+                async def recover_disk(delay: float) -> None:
+                    if asyncio.current_task() is adapter.listener:
+                        if case == "settle-ledger" and not failed:
+                            with closing(sqlite3.connect(ledger_file)) as db:
+                                db.execute("DROP TRIGGER outage")
+                            failed.append("ledger")
+                        await original_sleep(0)
+                    else:
+                        await original_sleep(delay)
+
+                with patch("asyncio.sleep", recover_disk):
+                    assert await adapter.connect()
+                    assert adapter.listener
+                    await asyncio.wait_for(adapter.listener, timeout=5)
+                assert failed and not notices and not adapter.has_fatal_error
+                assert (
+                    adapter.store.get("run")["phase"] == "done"
+                    and not adapter.send_path_degraded
+                )
+                assert sum("query Readback" in r["query"] for r in records) == 1
+                with closing(sqlite3.connect(ledger_file)) as db:
+                    assert db.execute("SELECT settled FROM receipts").fetchall() == [
+                        (1,)
+                    ]
+                await adapter.disconnect()
+                await make().poll()
+                assert (
+                    len(delivered) == 1
+                    and json.dumps(records).count("Sample verified.") == 1
+                )
+                return
             if case.startswith("lost-result") or case.startswith("lost-completion"):
                 try:
                     await adapter.poll()
@@ -1494,6 +1573,9 @@ if __name__ == "__main__":
         "gateway-storage-read",
         "gateway-unreadable",
         "gateway-fleeting",
+        "gateway-shutdown-corrupt",
+        "settle-profile",
+        "settle-ledger",
         "gateway-storage-final",
         "gateway-storage-refusal",
         "gateway-edit",

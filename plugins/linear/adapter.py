@@ -2,6 +2,7 @@
 
 import asyncio
 import fcntl
+import sqlite3
 import logging
 import time
 import hashlib
@@ -145,7 +146,7 @@ class Sessions(BasePlatformAdapter):
             try:
                 await self.listen_until_idle()
                 return
-            except OSError:
+            except (OSError, sqlite3.Error):
                 self.report_health(True)
                 if self._admitted is not None:
                     with suppress(HoldPending):
@@ -797,9 +798,14 @@ class Sessions(BasePlatformAdapter):
         def verified() -> Evidence:
             return Evidence.COMPLETED
 
-        await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
-        self.store.set("run", dict(run, phase="done"))
+        # Linear confirmed delivery. A local failure must retain the finishing
+        # record for read-only reconciliation, never turn it into a new hold.
         self._admitted = None
+        await asyncio.to_thread(ledger.dispatch, key, verified, reconcile=verified)
+        try:
+            self.store.set("run", dict(run, phase="done"))
+        except STATE_ERRORS:
+            raise OSError("Unable to persist Linear completion") from None
 
     async def send(
         self,
