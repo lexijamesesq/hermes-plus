@@ -92,9 +92,11 @@ or pending instruction blocks new changes. A tool that already started
 can still finish. Only explicitly configured verification tools may read
 through a gap in connectivity.
 
-The gateway normally checks active work every five seconds. After a quiet
-check with no active turn it waits about ten seconds. Network latency,
-long histories and provider limits can delay checks. If the control check
+The listener aims to check active work every five seconds and idle issues
+no more often than every ten seconds. For larger batches it allows one
+second per request, including time spent waiting for Linear. Eight active
+issues with one page each normally take about eight seconds per round.
+Long histories, slow responses and provider limits can delay checks. If the control check
 expires, work waits for a fresh read. A refused read backs off for that
 issue. Rate limits apply across the app user's requests in this gateway.
 

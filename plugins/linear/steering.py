@@ -366,7 +366,9 @@ class Steering(BasePlatformAdapter):
         async with aiohttp.ClientSession() as http:
             api = Linear(http, self.listening.budget)
             while True:
-                delay = 5
+                started = monotonic()
+                before = api.requests
+                delay = 0
                 try:
                     for path in self.ctx.state.data_dir.glob("issue:*"):
                         if monotonic() < self.next_read.get(path.name, 0):
@@ -394,7 +396,10 @@ class Steering(BasePlatformAdapter):
                 except Exception:
                     self.listening.invalidate()
                     log.error("Unable to admit Linear instructions. Retrying.")
-                await asyncio.sleep(delay)
+                # Budget one request per second on average for the listener.
+                # Count time already spent waiting for Linear toward the interval.
+                interval = max(5, api.requests - before)
+                await asyncio.sleep(max(0.5, delay, started + interval - monotonic()))
 
     async def interrupt(self, sid: str, operator: str, stop_id: str) -> bool:
 
@@ -582,7 +587,7 @@ class Steering(BasePlatformAdapter):
             and not lost
         ):
             if sid not in self.active and not self.listening.pickup_active(issue):
-                self.next_read[key] = monotonic() + 10
+                self.next_read[key] = started + 10
             return
         if get_scoped_secret("LINEAR_AGENT_TOKEN") != token:
             return

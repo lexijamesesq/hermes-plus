@@ -146,6 +146,7 @@ class RateLimit:
 class Linear:
     def __init__(self, session: ClientSession, budget: RateLimit | None = None):
         self.session = session
+        self.requests = 0
         self.budget = budget or RateLimit()
 
     async def _request(
@@ -155,6 +156,7 @@ class Linear:
         if remaining > 0:
             raise ProtocolError("Linear rate limit", str(ceil(remaining)))
         try:
+            self.requests += 1
             async with self.session.post(
                 "https://api.linear.app/graphql",
                 headers={"Authorization": f"Bearer {token}"},
