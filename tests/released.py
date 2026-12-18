@@ -35,7 +35,11 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
     plans: list[Any] = []
     starts: list[str] = []
     failures: list[str] = []
+    receipt = asyncio.Event()
+    resume_delivery = asyncio.Event()
+    lookups: list[str] = []
     prompts = {
+        "removed": "PRIVATE_REMOVED",
         "a": "COMPARE_WEST",
         "b": "ONLY_OVERDUE",
         "self": "PRIVATE_SELF",
@@ -66,6 +70,9 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             data["agentSessionUpdate"] = {"success": True}
         elif op == "Publish":
             writes.append(args["input"])
+            if args["input"].get("ephemeral") and not receipt.is_set():
+                receipt.set()
+                await resume_delivery.wait()
             data["agentActivityCreate"] = {"success": True}
         elif op == "Released":
             assert (
@@ -73,6 +80,11 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
                 and "includeArchived: true" not in doc["query"]
             )
             key = args["activity"]
+            lookups.append(key)
+            if key == "removed" and lookups.count(key) > 1:
+                return web.json_response(
+                    {"data": dict(viewer=viewer, agentActivities=dict(nodes=[]))}
+                )
             user = dict(
                 id="operator" if key != "self" else "app",
                 active=True,
@@ -102,6 +114,8 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             return web.json_response({"errors": [{}]})
         return web.json_response({"data": data})
 
+    west = asyncio.Event()
+    correct = asyncio.Event()
     delay = asyncio.Event()
     reading = asyncio.Event()
 
@@ -141,6 +155,9 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
                     op = "update"
                     args.update(revision=1, plan=plan, progress="Scope confirmed")
                 elif "COMPARE_WEST" in msg or after_progress:
+                    if not after_progress:
+                        west.set()
+                        await correct.wait()
                     op = "complete"
                     args.update(
                         revision=2,
@@ -210,11 +227,13 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             await asyncio.sleep(0.1)
         raise AssertionError((body, bodies(), len(turns), failures))
 
-    async def send(key: str, expected: int = 200) -> None:
+    async def send(
+        key: str, expected: int = 200, *, stamp: int | None = None, invalid: str = ""
+    ) -> None:
         data = dict(
             type="AgentSessionEvent",
             action="prompted",
-            webhookTimestamp=int(time.time() * 1000),
+            webhookTimestamp=stamp or int(time.time() * 1000),
             organizationId="workspace",
             appUserId="app",
             agentSession=dict(
@@ -230,8 +249,14 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
                 content={"body": "PRIVATE_PAYLOAD"},
             ),
         )
+        if invalid and invalid != "signature":
+            parent, _, field = invalid.rpartition(".")
+            target: Any = data[parent] if parent else data
+            target[field] = "other"
         raw = json.dumps(data).encode()
         sig = hmac.digest(b"synthetic-signature", raw, "sha256").hex()
+        if invalid == "signature":
+            raw += b" "
         async with (
             ClientSession() as c,
             c.post(
@@ -301,6 +326,17 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             await wait_for_body("Which comparison?")
             assert len(turns) == 2 and "FINDING_TEST" in turns[1]
             await asyncio.sleep(1)
+        offline = int(time.time() * 1000)
+        try:
+            await send("a", stamp=offline)
+        except ConnectionRefusedError:
+            pass
+        except OSError as exc:
+            assert exc.errno == 111
+        else:
+            raise AssertionError("Expected an offline gateway")
+        # Retry the same signed bytes after Linear's first retry interval.
+        await asyncio.sleep(61)
         async with gateway(home, endpoint):
             for _ in range(150):
                 try:
@@ -308,11 +344,36 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
                     break
                 except OSError:
                     await asyncio.sleep(0.1)
-            await send("a")
-            await wait_for_body("Checked west\n\nSource: ticket")
+            assert lookups == ["self"]
+            await send("a", 403, invalid="signature")
+            await send("a", 403, stamp=offline - 3600000)
+            await send("a", 403, stamp=int(time.time() * 1000) + 61000)
+            for field in (
+                "appUserId",
+                "organizationId",
+                "agentSession.id",
+                "agentSession.issueId",
+                "agentSession.appUserId",
+                "agentSession.organizationId",
+                "agentActivity.agentSessionId",
+                "agentActivity.userId",
+            ):
+                await send("a", invalid=field)
+            assert lookups == ["self"]
+            await send("a", stamp=offline)
+            await asyncio.wait_for(receipt.wait(), 5)
+        assert len(turns) == 2
+        resume_delivery.set()
+        async with gateway(home, endpoint):
+            await asyncio.wait_for(west.wait(), 20)
+            await send("a", 403, stamp=offline)
             await send("a")
             assert len(turns) == 3 and "COMPARE_WEST" in turns[-1]
+            await send("removed")
             await send("b")
+            await send("b")
+            correct.set()
+            await wait_for_body("Checked west\n\nSource: ticket")
             await wait_for_body("Zero overdue\n\nSource: ticket")
             await send("quiet")
             await wait_for_body(

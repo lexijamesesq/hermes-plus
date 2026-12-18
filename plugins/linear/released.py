@@ -16,7 +16,7 @@ from gateway.platforms.event import MessageEvent
 from gateway.session_context import get_session_env, bound_session_env
 
 from . import PLATFORM
-from .client import Linear, Prompt, ProtocolError
+from .client import AccessDenied, Linear, Prompt, ProtocolError, SessionClosed
 from .credentials import Credentials
 from .work import Change, origin, register_tool, reject, text
 
@@ -58,6 +58,7 @@ class Callback(BasePlatformAdapter):
         ):
             return False
         self.loop = asyncio.get_running_loop()
+        self.connected_at = int(time.time() * 1000)
         self.issues = self.ctx.state.get("released", {})
         app = web.Application()
         app.router.add_post("/webhooks/linear-session", self.receive)
@@ -73,7 +74,7 @@ class Callback(BasePlatformAdapter):
         self._mark_connected()
         for issue, row in self.issues.items():
             if row.get("pending"):
-                self.ctx.spawn_task(self.deliver(issue))
+                self.ctx.spawn_task(self.deliver(issue, row["pending"][0]))
         return True
 
     async def disconnect(self) -> None:
@@ -106,25 +107,50 @@ class Callback(BasePlatformAdapter):
                     raise ProtocolError("Wrong scope")
                 self.save(issue, {"phase": "creating"})
                 sid = await self.api.start(token, issue)
-                self.save(issue, {"session": sid, "phase": "opening"})
+                row: dict[str, Any] = dict(
+                    session=sid,
+                    revision=1,
+                    phase="opening",
+                    plan=change.steps,
+                    title=change.title,
+                    finding=change.body,
+                    pending=[],
+                    seen=[],
+                )
+                self.save(issue, row)
                 await self.api.plan(token, sid, change.steps, title=change.title)
                 await self.api.publish(token, sid, "thought", change.body)
-                self.save(
-                    issue,
-                    dict(
-                        session=sid,
-                        revision=1,
-                        phase="working",
-                        plan=change.steps,
-                        title=change.title,
-                        finding=change.body,
-                        pending="pickup",
-                        seen=[],
-                    ),
-                )
-            await self.deliver(issue)
-        except Exception:
+                self.save(issue, dict(row, phase="working", pending=["pickup"]))
+        except (ProtocolError, OSError):
             log.error("Linear pickup unconfirmed. Inspect the issue before retrying.")
+            return
+        await self.deliver(issue, "pickup")
+
+    async def lookup(self, token: str, issue: str, sid: str, key: str) -> Prompt | None:
+        return await self.api.released(
+            token,
+            workspace=self.workspace,
+            app=self.app,
+            team=self.team,
+            operator=self.operator,
+            issue=issue,
+            session=sid,
+            activity=key,
+        )
+
+    async def stop(self, issue: str, row: dict[str, Any], token: str, key: str) -> None:
+        sid = row["session"]
+        self.active.pop(sid, None)
+        self.save(issue, dict(row, phase="stopped", pending=[]))
+        await self.handle_message(
+            self.event(sid, key, self.operator, "/stop", control=True)
+        )
+        await self.api.publish(
+            token,
+            sid,
+            "response",
+            "Stop requested. Further issue steps are blocked. Send Resume to continue.",
+        )
 
     async def receive(self, request: web.Request) -> web.Response:
         raw = await request.read()
@@ -136,8 +162,7 @@ class Callback(BasePlatformAdapter):
             raise web.HTTPForbidden()
         try:
             data = json.loads(raw)
-            if abs(int(time.time() * 1000) - int(data["webhookTimestamp"])) > 60000:
-                raise web.HTTPForbidden()
+            stamp = int(data["webhookTimestamp"])
             if data["type"] != "AgentSessionEvent" or data["action"] != "prompted":
                 return web.Response()
             s = data["agentSession"]
@@ -167,36 +192,24 @@ class Callback(BasePlatformAdapter):
             return web.Response()
         async with self.lock(issue):
             row = self.issues[issue]
-            if key in row.get("seen", []):
+            age = int(time.time() * 1000) - stamp
+            # A signed retry can retain the original timestamp. Only bridge
+            # downtime for the still-open question on this exact session.
+            if abs(age) > 60000 and not (
+                row["phase"] == "waiting"
+                and row["asked_at"] <= stamp <= self.connected_at
+                and age <= 8 * 3600000
+            ):
+                raise web.HTTPForbidden()
+            if key in row["seen"]:
                 return web.Response()
             token = await self.credentials.token()
-            prompt = await self.api.released(
-                token,
-                workspace=self.workspace,
-                app=self.app,
-                team=self.team,
-                operator=self.operator,
-                issue=issue,
-                session=sid,
-                activity=key,
-            )
+            prompt = await self.lookup(token, issue, sid, key)
             if not prompt:
                 return web.Response()
+            row = dict(row, seen=[*row["seen"], key])
             if prompt.stop:
-                self.active.pop(sid, None)
-                self.save(
-                    issue,
-                    dict(row, phase="stopped", pending=None, seen=[*row["seen"], key]),
-                )
-                await self.handle_message(
-                    self.event(sid, key, self.operator, "/stop", control=True)
-                )
-                await self.api.publish(
-                    token,
-                    sid,
-                    "response",
-                    "Stop requested. Further issue steps are blocked. Send Resume to continue.",
-                )
+                await self.stop(issue, row, token, key)
                 return web.Response()
             if row["phase"] == "stopped" and prompt.body.strip().casefold() != "resume":
                 await self.api.publish(
@@ -205,15 +218,22 @@ class Callback(BasePlatformAdapter):
                     "response",
                     "Work remains stopped. Send Resume by itself to continue.",
                 )
-                self.save(issue, dict(row, seen=[*row["seen"], key]))
+                self.save(issue, row)
                 return web.Response()
-            if row.get("pending"):
-                raise web.HTTPServiceUnavailable()
-            self.save(
-                issue, dict(row, phase="working", pending=key, seen=[*row["seen"], key])
-            )
-        self.ctx.spawn_task(self.deliver(issue, prompt))
+            self.save(issue, dict(row, phase="working", pending=[*row["pending"], key]))
+            if not row["pending"]:
+                self.ctx.spawn_task(self.deliver(issue, key, prompt))
         return web.Response()
+
+    def advance(
+        self, issue: str, row: dict[str, Any], phase: str = "incomplete"
+    ) -> None:
+        pending = row["pending"][1:]
+        self.save(
+            issue, dict(row, phase="working" if pending else phase, pending=pending)
+        )
+        if pending:
+            self.ctx.spawn_task(self.deliver(issue, pending[0]))
 
     def event(
         self, sid: str, key: str, actor: str, body: str, *, control: bool = False
@@ -234,7 +254,9 @@ class Callback(BasePlatformAdapter):
             + PRIVATE,
         )
 
-    async def deliver(self, issue: str, prompt: Prompt | None = None) -> None:
+    async def deliver(
+        self, issue: str, key: str, prompt: Prompt | None = None, *, retry: bool = True
+    ) -> None:
         # Linear can release a correction before Hermes retires the previous
         # reply. Wait outside the lock so Stop can still preempt the handoff.
         previous = self.processing.get(self.issues[issue]["session"])
@@ -242,26 +264,37 @@ class Callback(BasePlatformAdapter):
             await asyncio.wait({previous})
         async with self.lock(issue):
             row = self.issues[issue]
-            key = row.get("pending")
-            if not key:
+            if row["pending"][:1] != [key]:
                 return
             sid = row["session"]
             instruction = "Carry out this plan."
             if key != "pickup":
-                token = await self.credentials.token()
-                if prompt and prompt.id != key:
+                try:
+                    token = await self.credentials.token()
+                    prompt = prompt or await self.lookup(token, issue, sid, key)
+                except ProtocolError as exc:
+                    if retry:
+                        self.ctx.spawn_task(
+                            self.retry_read(
+                                issue, key, exc.retry_delay() if exc.retry_after else 1
+                            )
+                        )
+                        return
+                    log.error("Could not recheck Linear release. No turn started.")
+                    self.advance(issue, row)
+                    await self.api.publish(
+                        await self.credentials.token(),
+                        sid,
+                        "error",
+                        "Could not confirm this reply. Send a follow-up to continue.",
+                    )
                     return
-                prompt = prompt or await self.api.released(
-                    token,
-                    workspace=self.workspace,
-                    app=self.app,
-                    team=self.team,
-                    operator=self.operator,
-                    issue=issue,
-                    session=sid,
-                    activity=key,
-                )
-                if not prompt or prompt.stop:
+                if not prompt:
+                    log.warning("Release no longer authorized. Skipping it.")
+                    self.advance(issue, row)
+                    return
+                if prompt.stop:
+                    await self.stop(issue, row, token, key)
                     return
                 instruction = prompt.body
                 try:
@@ -285,6 +318,10 @@ class Callback(BasePlatformAdapter):
             )
             self.active[sid] = event
             await self.handle_message(event)
+
+    async def retry_read(self, issue: str, key: str, delay: int) -> None:
+        await asyncio.sleep(delay)
+        await self.deliver(issue, key, retry=False)
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         sid = event.source.chat_id
@@ -311,7 +348,7 @@ class Callback(BasePlatformAdapter):
             if self.active.get(sid) is not event:
                 return
             self.active.pop(sid)
-            self.save(issue, dict(self.issues[issue], phase="incomplete", pending=None))
+            self.advance(issue, self.issues[issue])
             await self.api.publish(
                 await self.credentials.token(),
                 sid,
@@ -356,6 +393,8 @@ class Callback(BasePlatformAdapter):
                 if change.asking
                 else "thought"
             )
+            if change.asking:
+                row = dict(row, asked_at=int(time.time() * 1000))
             await self.api.publish(token, sid, kind, change.body)
             revision = change.revision + 1
             phase = (
@@ -365,18 +404,12 @@ class Callback(BasePlatformAdapter):
                 if change.asking
                 else "working"
             )
-            self.save(
-                issue,
-                dict(
-                    row,
-                    revision=revision,
-                    phase=phase,
-                    pending=None,
-                    plan=change.steps or row["plan"],
-                ),
-            )
-            if phase != "working":
+            row = dict(row, revision=revision, plan=change.steps or row["plan"])
+            if phase == "working":
+                self.save(issue, row)
+            else:
                 self.active.pop(sid, None)
+                self.advance(issue, row, phase)
             return json.dumps(dict(accepted=True, revision=revision))
 
 
@@ -488,6 +521,15 @@ def register_callback(ctx: "PluginContext") -> None:
                 ):
                     origin(ctx, session_id)
                     key = (text(session_id), text(task_id))
+                    phase = adapter.issues.get(change.issue, {}).get("phase")
+                    if phase == "creating":
+                        return reject(
+                            "Session creation unconfirmed. Reconcile the issue before another pickup."
+                        )
+                    if phase == "opening":
+                        return reject(
+                            "Session opened. Continue on the existing Linear session."
+                        )
                     if key in nominations or change.issue in adapter.issues:
                         return reject("Issue already nominated")
                     nominations[key] = change
@@ -503,7 +545,13 @@ def register_callback(ctx: "PluginContext") -> None:
                     adapter.publish(change, event), adapter.loop
                 )
                 return await asyncio.wrap_future(future)
-            except Exception:
+            except (ValueError, KeyError, TypeError):
+                return reject("Check the current turn, grants and work fields")
+            except SessionClosed:
+                return reject("Linear session closed or issue archived")
+            except AccessDenied:
+                return reject("Linear refused access. Check the account grant.")
+            except (RuntimeError, OSError, ProtocolError):
                 return reject(
                     "Cannot confirm this request. Check Linear before retrying."
                 )

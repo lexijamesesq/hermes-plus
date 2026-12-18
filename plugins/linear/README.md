@@ -49,8 +49,17 @@ enable the corresponding toolsets in Hermes. Check the resolved list.
 The signed notification identifies the released activity. The adapter
 checks that record with Linear and uses the author's current text.
 It stores issue metadata, plan, finding and receipt IDs in Hermes plugin
-state. Acknowledged replies can be rechecked after restart. Ordinary
-channel sends are refused and can produce local delivery warnings.
+state. Replies that arrive during work wait in receipt order. The adapter
+checks each delayed reply again before starting its turn. Stop discards
+outstanding replies. Ordinary channel sends are refused and can produce
+local delivery warnings.
+
+A reply sent during downtime requires a signed redelivery from Linear.
+The normal timestamp window is one minute. Only an unanswered question
+can accept an older signature from between the question and reconnect,
+for up to eight hours. The same identity checks and activity deduplication
+apply. An expired or undelivered webhook cannot be recovered by reading
+the conversation because queued messages can already be visible there.
 
 This is a supervised candidate. Real retry timestamps, live cancellation,
 unconfirmed writes and crash recovery during work still need qualification.
