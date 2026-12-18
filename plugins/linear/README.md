@@ -248,7 +248,15 @@ inspection of the issue and gateway.
 ## When a session ends
 
 A profile keeps one record per issue. It cannot start the same issue again
-after completion. The listener retires dismissed or archived sessions and
+after completion. The listener keeps the conversation until it checks for
+input once more after a confirmed result. Failed reads retry under the
+usual provider limits. A correction visible through that check can amend
+the answer in the same session. Only configured read-only checks and a
+revised result are available. Stop still takes priority. Once a check
+finds no new instructions, the listener drops the conversation and stops
+reading that issue. Later messages cannot reopen it.
+
+The listener retires dismissed or archived sessions and
 archived issues. Check any unfinished outside action at its source before
 moving work elsewhere. A refused read delays checks for that issue by at
 least a minute. Restore the grant to resume checks.

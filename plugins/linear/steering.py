@@ -189,6 +189,8 @@ def authorize_tool(
             return None
         if read_only:
             return ""
+        if saved.get("finalizing"):
+            return None
         if not control.current(key, ctx.get_config("operator")):
             saved["missed_control"] = True
             store.set(key, saved)
@@ -265,7 +267,12 @@ def reserve(
     ] or [current]
     mode: Mode = "work"
     recovery: dict[str, Any] = {}
-    if "interrupted" in saved:
+    if saved.get("finalizing"):
+        recovery["recovery"] = (
+            "The work has ended. Use only read-only checks. Do not repeat actions. "
+            "Use linear_session_complete to correct the result or explain the limitation."
+        )
+    elif "interrupted" in saved:
         recovery["interrupted"] = list(saved.get("interrupted", {}).values())
         answers = [p.body.strip() for p in replies if p.body.strip() in OUTCOMES]
         if saved["phase"] == "waiting" and not lost:
@@ -572,7 +579,8 @@ class Steering(BasePlatformAdapter):
         if (
             not saved
             or not saved.get("session")
-            or saved.get("phase") in ("done", "closed")
+            or saved.get("phase") == "closed"
+            or (saved.get("phase") == "done" and not saved.get("finalizing"))
         ):
             return
         issue = saved.get("issue")
@@ -631,7 +639,7 @@ class Steering(BasePlatformAdapter):
         )
         if (
             not replies
-            and saved["phase"] != "publishing"
+            and saved["phase"] not in ("publishing", "done")
             and not unattended
             and not saved.get("missed_control")
             and not saved.get("notice")
@@ -647,6 +655,13 @@ class Steering(BasePlatformAdapter):
             if not try_lock(lock.fileno()):
                 return
             if store.get(key) != saved:
+                return
+            # Retire only after a successful read following publication. A
+            # correction may have crossed the final mutation in either order.
+            if saved["phase"] == "done" and not replies:
+                for field in ("history", "plan", "title", "seen", "finalizing"):
+                    saved.pop(field, None)
+                store.set(key, saved)
                 return
             # A known session can receive input before the first finding lands.
             guidance = "Send Resume by itself in this session to continue."

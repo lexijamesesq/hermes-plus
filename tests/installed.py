@@ -260,6 +260,16 @@ def token(rejected=None):
                 and body["variables"]["input"]["content"]["type"] == "response"
             ):
                 return web.Response(status=503)
+            if (
+                case in ("issue-question", "issue-direction")
+                and body["variables"]["input"]["content"]["type"] == "response"
+                and not any(p["id"] == "late" for p in prompts)
+            ):
+                late = prompt("late")
+                late["content"]["body"] = "Include sample size"
+                prompts.insert(0, late)
+                if case == "issue-direction":
+                    return web.Response(status=503)
             data = {"agentActivityCreate": {"success": True}}
         else:
             listening = sum(r["query"] == query for r in records) > 2

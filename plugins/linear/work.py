@@ -170,8 +170,7 @@ def confirm(saved: dict[str, Any], change: Change) -> None:
         saved.pop("interrupted", None)
         saved.pop("retry", None)
     if change.final:
-        for key in ("history", "plan", "title", "seen"):
-            saved.pop(key, None)
+        saved["history"].append({"result": change.body})
     elif not change.title:
         kind = "question" if change.asking else "progress"
         saved["history"].append({kind: change.body})
@@ -260,6 +259,8 @@ async def submit(
             return reject(
                 "This profile already completed the issue. Starting it again is unsupported."
             )
+        if saved.get("finalizing") and not change.final:
+            return reject("Only a corrected result can follow a final answer")
         if saved.get("reserved") or saved.get("message") != (
             mark.message if mark else None
         ):
@@ -364,6 +365,9 @@ async def submit(
                 if not await allow_write():
                     return reject("Review Linear input or changed access")
                 saved["activity"] = str(uuid4())
+                if change.final:
+                    # Even an ambiguous response must not reopen tool access.
+                    saved["finalizing"] = True
                 checkpoint("publishing")
                 await api.publish(
                     token,
