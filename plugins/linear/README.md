@@ -49,7 +49,9 @@ enable the corresponding toolsets in Hermes. Check the resolved list.
 For optional pickup in a private Slack conversation, enable the same
 toolset for Slack and grant one human and their direct message in the
 primary Slack workspace. Keep the existing Slack adapter and its own
-allowlist. Use these synthetic examples under the plugin settings.
+allowlist. Include the human’s exact ID in `SLACK_ALLOWED_USERS` and the
+plugin origin list. The return checks both again. Use these synthetic
+examples under the plugin settings.
 
 ```yaml
 origins:

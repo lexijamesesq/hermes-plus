@@ -19,7 +19,8 @@ from gateway_restart import gateway
 
 
 async def run(home: Path, archive: str | None, independent: bool, resume: str) -> None:
-    slack = "--slack" in sys.argv
+    revoked = "--revoked" in sys.argv
+    slack = "--slack" in sys.argv or revoked
     os.environ["HERMES_HOME"] = str(home)
     from cron.jobs import create_job
 
@@ -359,17 +360,25 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                 assert len(turns) == 2 and "FINDING_TEST" in turns[1]
             await asyncio.sleep(1)
         if slack:
+            if revoked:
+                settings["origins"]["slack"] = "U1234"
+                path.write_text(json.dumps(config))
             async with gateway(home, endpoint):
                 async with asyncio.timeout(25):
                     while len(refused) < 3:
                         await asyncio.sleep(0.1)
-                    assert "already nominated" in refused[-1]
+                    assert (
+                        "Check the current turn" if revoked else "already nominated"
+                    ) in refused[-1]
                     resume_delivery.set()
                     correct.set()
                     await send("a")
                     await send("a")
                     await wait_for_body("Checked west\n\nSource: ticket")
-                    while "Checked west" not in (home / "sent").read_text():
+                    while (
+                        not revoked
+                        and "Checked west" not in (home / "sent").read_text()
+                    ):
                         await asyncio.sleep(0.1)
                     await asyncio.sleep(0.5)
                     sent = [
@@ -381,9 +390,17 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                         for m in sent
                         if "Checked west" in m["text"]
                     ]
-                    assert results == [
-                        ("D123", "1700000003.000001", "Checked west\n\nSource: ticket")
-                    ], results
+                    assert results == (
+                        []
+                        if revoked
+                        else [
+                            (
+                                "D123",
+                                "1700000003.000001",
+                                "Checked west\n\nSource: ticket",
+                            )
+                        ]
+                    ), results
                     assert not any(
                         term in str(sent)
                         for term in (
@@ -399,7 +416,9 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                         {"content": "Identify overdue jobs", "status": "completed"}
                     ]
                     print(
-                        "Slack thread preserved across restart. One authorized reply and one result."
+                        "Invalid Slack grant prevented the return."
+                        if revoked
+                        else "Slack thread preserved across restart. One authorized reply and one result."
                     )
             return
         offline = int(time.time() * 1000)
@@ -494,7 +513,7 @@ if __name__ == "__main__":
         args = [
             arg
             for arg in sys.argv[1:]
-            if arg not in ("--independent", "--plain", "--slack")
+            if arg not in ("--independent", "--plain", "--slack", "--revoked")
         ]
         asyncio.run(
             run(

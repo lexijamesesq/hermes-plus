@@ -18,7 +18,7 @@ from gateway.session_context import get_session_env, bound_session_env
 from . import PLATFORM
 from .client import AccessDenied, Linear, Prompt, ProtocolError, SessionClosed
 from .credentials import Credentials
-from .work import Change, origin, register_tool, reject, text
+from .work import Change, granted, origin, register_tool, reject, text
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -95,9 +95,16 @@ class Callback(BasePlatformAdapter):
     def lock(self, issue: str) -> asyncio.Lock:
         return self.locks.setdefault(issue, asyncio.Lock())
 
+    def slack_allowed(self, actor: str) -> bool:
+        users = get_scoped_secret("SLACK_ALLOWED_USERS", "")
+        return granted(self.ctx.get_config("origins"), "slack", actor) and actor in {
+            user.strip() for user in users.split(",")
+        }
+
     def slack_origin(self) -> dict[str, str] | None:
         if bound_session_env("HERMES_SESSION_PLATFORM") != "slack":
             return None
+        actor = text(bound_session_env("HERMES_SESSION_ACTOR_ID"))
         route = dict(
             workspace=text(bound_session_env("HERMES_SESSION_SCOPE_ID")),
             channel=text(bound_session_env("HERMES_SESSION_CHAT_ID")),
@@ -107,11 +114,12 @@ class Callback(BasePlatformAdapter):
             or not route["channel"].startswith("D")
             or route != self.ctx.get_config("slack_dm")
             or self.slack is None
+            or not self.slack_allowed(actor)
         ):
             raise ValueError("Private Slack route required")
         return dict(
             **route,
-            actor=text(bound_session_env("HERMES_SESSION_ACTOR_ID")),
+            actor=actor,
             thread=text(
                 bound_session_env("HERMES_SESSION_THREAD_ID")
                 or bound_session_env("HERMES_SESSION_MESSAGE_ID")
@@ -124,8 +132,7 @@ class Callback(BasePlatformAdapter):
             self.slack is None
             or self.ctx.get_config("slack_dm")
             != dict(workspace=target["workspace"], channel=target["channel"])
-            or target["actor"]
-            not in (self.ctx.get_config("origins") or {}).get("slack", [])
+            or not self.slack_allowed(target["actor"])
         ):
             log.warning("Slack return grant removed. Result remains in Linear.")
             return

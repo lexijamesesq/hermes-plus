@@ -67,10 +67,12 @@ The turn gets authority only for that issue. The origin cannot race it
 to publish a stale result. Reconcile uncertain delivery with the original
 system before another attempt. See the [receipt contract](plugins/linear/DESIGN.md).
 
-Slack remains a separate Hermes platform. A future handoff must bind the
-originating person, workspace, channel and thread, resume at most once and
-return only an authorized result. A link between conversations grants no
-authority. Prove the public routing interface before adding a bridge.
+Slack remains a separate Hermes platform. The optional direct message
+route records the bound human, workspace, channel and thread. A signed
+reply continues the private issue conversation once. A confirmed result
+can return through the connected Slack handler without another model
+turn. Both the origin grant and the explicit Slack user allowlist must
+still match. A conversation link grants no authority.
 
 ## Open compatibility questions
 

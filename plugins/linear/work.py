@@ -102,6 +102,11 @@ class Change:
         return cls(issue, revision, None, steps, body, operation == "complete")
 
 
+def granted(grants: object, platform: str, actor: str) -> bool:
+    allowed = grants.get(platform) if isinstance(grants, dict) else None
+    return isinstance(allowed, list) and actor in allowed
+
+
 def origin(ctx: "PluginContext", session_id: object) -> str:
     from gateway.session_context import get_session_env
 
@@ -142,8 +147,7 @@ def origin(ctx: "PluginContext", session_id: object) -> str:
             ):
                 raise ValueError("No authorized instruction")
             return mark.owner
-    allowed = grants.get(platform)
-    if not isinstance(allowed, list) or actor not in allowed:
+    if not granted(grants, platform, actor):
         raise ValueError("Origin not granted")
     return digest([platform, actor, route, text(session_id)])
 
