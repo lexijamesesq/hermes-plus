@@ -867,9 +867,9 @@ class Steering(BasePlatformAdapter):
                 saved["seen"].extend(digest([p.id, p.body]) for p in replies[:resume])
                 replies = replies[resume:]
             self.check_grant(token)
-            # Claiming an issue revokes the pickup turn under the same lock
-            # used to authorize tools. Account for its outstanding actions.
-            if not saved.get("message") and saved.get("effect"):
+            # A failed progress update can leave an action outstanding on
+            # either the original pickup or a later private turn.
+            if saved.get("effect"):
                 preserve_interruption(saved)
             context, mode = reserve(saved, replies, bool(lost))
             store.set(key, saved)
