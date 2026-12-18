@@ -259,6 +259,14 @@ class Linear:
             "agentSessionUpdate",
         )
 
+    async def acknowledge(self, token: str, session: str) -> None:
+        activity = {
+            "agentSessionId": session,
+            "ephemeral": True,
+            "content": {"type": "thought", "body": "I received your reply."},
+        }
+        await self._request(token, PUBLISH, {"input": activity}, "agentActivityCreate")
+
     async def publish(
         self,
         token: str,

@@ -234,6 +234,10 @@ def token(rejected=None):
                 prompts.insert(0, prompt("new", case == "issue-stop"))
             data = {"agentSessionUpdate": {"success": True}}
         elif "agentActivityCreate" in query:
+            if case == "issue-direction" and body["variables"]["input"].get(
+                "ephemeral"
+            ):
+                return web.Response(status=503)
             if (
                 case in ("issue-controls-absent", "issue-controls-delivered")
                 and body["variables"]["input"]["content"]["type"] == "elicitation"

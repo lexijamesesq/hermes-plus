@@ -840,6 +840,13 @@ class Steering(BasePlatformAdapter):
                 preserve_interruption(saved)
             context, mode = reserve(saved, replies, bool(lost))
             store.set(key, saved)
+        # A temporary receipt is best effort. Never replay the reply or hold
+        # the listener through a full request timeout for a status indicator.
+        try:
+            async with asyncio.timeout(2):
+                await api.acknowledge(token, sid)
+        except (ProtocolError, TimeoutError):
+            log.warning("Linear did not confirm the temporary reply receipt.")
         self.listening.record_read(key, started, token)
         await self.dispatch(saved, operator, context, mode)
 
