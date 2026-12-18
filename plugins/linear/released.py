@@ -149,7 +149,7 @@ class Callback(BasePlatformAdapter):
             token,
             sid,
             "response",
-            "Further steps are blocked. I requested interruption of the current turn. A read already underway may finish. Send Resume alone to continue.",
+            "Further steps are blocked. I requested interruption of the current turn. A read already underway may finish. Send Resume by itself to continue.",
         )
 
     async def receive(self, request: web.Request) -> web.Response:
