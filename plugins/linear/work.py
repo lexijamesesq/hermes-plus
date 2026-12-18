@@ -642,6 +642,7 @@ def register_tool(
         "issue": {"type": "string", "description": "Linear issue UUID"},
         "plan": {
             "type": "array",
+            "description": "Replace the current checklist. Group work by outcome, update statuses in place, and remove obsolete steps. Omit routine checks and tool names.",
             "items": {
                 "type": "object",
                 "properties": {

@@ -46,6 +46,34 @@ issue work. Give it only reviewed synchronous reads and the issue tools.
 Use the actual registered read names in `verification_tools` and separately
 enable the corresponding toolsets in Hermes. Check the resolved list.
 
+For optional pickup in a private Slack conversation, enable the same
+toolset for Slack and grant one human and their direct message in the
+primary Slack workspace. Keep the existing Slack adapter and its own
+allowlist. Use these synthetic examples under the plugin settings.
+
+```yaml
+origins:
+  slack: [U123]
+slack_dm:
+  workspace: T123
+  channel: D123
+```
+
+The gateway supplies the sender, workspace, DM and thread. A top-level
+request starts a thread on that message. The agent can nominate the issue
+without delegating it. Keep the checklist focused on outcomes. Replace
+obsolete steps when changing direction. Use progress for material findings.
+Keep private Slack details out of every public field.
+
+After a confirmed completion, the plugin returns the result and evidence
+to the original thread through the connected Slack Bolt client. It checks
+the workspace first. Hermes conversation cards appeared in the transcript
+without sending a Slack message in the gateway test. Using the registered
+Slack handler avoids another connection and model turn. The return is
+best effort. If delivery is uncertain, compare the thread with Linear.
+There is no automatic resend. Removing the Slack origin and DM settings
+and restarting the gateway disables returns, including for open sessions.
+
 The signed notification identifies the released activity. The adapter
 checks that record with Linear and uses the author's current text.
 It stores issue metadata, plan, finding and receipt IDs in Hermes plugin
