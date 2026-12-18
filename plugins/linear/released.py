@@ -481,7 +481,9 @@ class Callback(BasePlatformAdapter):
             else:
                 self.active.pop(sid, None)
                 self.advance(issue, row, phase)
-                if change.final and row.get("slack") and len(row["pending"]) == 1:
+                # Each confirmed Linear result belongs to its own release.
+                # A later prompt can disappear before its turn.
+                if change.final and row.get("slack"):
                     self.ctx.spawn_task(self.return_result(row, change.body))
             return json.dumps(dict(accepted=True, revision=revision))
 

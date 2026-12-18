@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestServer
 
 
 if __name__ == "__main__":
-    # Only redirect Linear transport. Run the pinned CLI with its normal
+    # Replace Linear and optional Slack transports. Run the pinned CLI with its normal
     # gateway, scheduler, session store and tool dispatch.
     if Path("slack-test").exists():
         from slack_transport import simulate
@@ -48,7 +48,7 @@ async def gateway(home: Path, endpoint: str) -> AsyncIterator[None]:
         env={
             **(
                 {
-                    "SLACK_ALLOWED_USERS": "U123,U999",
+                    "SLACK_ALLOWED_USERS": (home / "slack-test").read_text(),
                     "SLACK_BOT_TOKEN": "xoxb-synthetic",
                     "SLACK_APP_TOKEN": "xapp-synthetic",
                 }

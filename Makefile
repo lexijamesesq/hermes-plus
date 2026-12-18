@@ -48,7 +48,9 @@ released:
 	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --plain
 	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --independent
 	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --slack
-	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --revoked
+	for change in scalar plugin native workspace; do \
+		$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --slack $$change || exit 1; \
+	done
 
 .PHONY: consumer-released
 consumer-released: package

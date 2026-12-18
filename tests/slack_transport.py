@@ -17,7 +17,7 @@ async def respond(
     params = kwargs.get("json") or kwargs.get("params") or {}
     data: dict[str, Any] = dict(
         ok=True,
-        team_id="T123",
+        team_id="T456" if Path("workspace-changed").exists() else "T123",
         user_id="UBOT",
         bot_id="B123",
         user="assistant",
@@ -48,7 +48,7 @@ async def socket(handler: AsyncSocketModeHandler) -> None:
     first = not Path("restarted").exists()
     Path("restarted").touch()
     chats = (
-        [("U999", "D999"), ("U123", "D234"), ("U123", "D123")]
+        [("U999", "D123"), ("U123", "D234"), ("U123", "D123")]
         if first
         else [("U123", "D123")]
     )
@@ -73,6 +73,8 @@ async def socket(handler: AsyncSocketModeHandler) -> None:
         )
         await handler.app.async_dispatch(request)
         await asyncio.sleep(0.5)
+    if not first:
+        Path("reconnected").touch()
     await asyncio.Event().wait()
 
 

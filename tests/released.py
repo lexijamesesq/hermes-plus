@@ -1,11 +1,11 @@
 """Real gateway, one unassigned issue. Only the provider and model are simulated."""
 
+import argparse
 import asyncio
 import hmac
 import json
 import os
 import shutil
-import sys
 import tarfile
 import tempfile
 import time
@@ -18,9 +18,10 @@ from aiohttp.test_utils import TestServer
 from gateway_restart import gateway
 
 
-async def run(home: Path, archive: str | None, independent: bool, resume: str) -> None:
-    revoked = "--revoked" in sys.argv
-    slack = "--slack" in sys.argv or revoked
+async def run(
+    home: Path, archive: str | None, independent: bool, resume: str, slack: str | None
+) -> None:
+    revoked = slack not in (None, "intact")
     os.environ["HERMES_HOME"] = str(home)
     from cron.jobs import create_job
 
@@ -316,7 +317,7 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
         if slack:
-            (home / "slack-test").touch()
+            (home / "slack-test").write_text("U123,U999")
             settings.update(
                 origins={"slack": ["U123"]},
                 slack_dm=dict(workspace="T123", channel="D123"),
@@ -360,25 +361,39 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                 assert len(turns) == 2 and "FINDING_TEST" in turns[1]
             await asyncio.sleep(1)
         if slack:
-            if revoked:
-                settings["origins"]["slack"] = "U1234"
+            if slack == "native":
+                (home / "slack-test").write_text("U999")
+            elif slack in ("scalar", "plugin"):
+                settings["origins"]["slack"] = (
+                    "U1234" if slack == "scalar" else ["U999"]
+                )
                 path.write_text(json.dumps(config))
             async with gateway(home, endpoint):
                 async with asyncio.timeout(25):
-                    while len(refused) < 3:
-                        await asyncio.sleep(0.1)
-                    assert (
-                        "Check the current turn" if revoked else "already nominated"
-                    ) in refused[-1]
+                    if slack == "native":
+                        while not (home / "reconnected").exists():
+                            await asyncio.sleep(0.1)
+                    else:
+                        while len(refused) < 3:
+                            await asyncio.sleep(0.1)
+                        expected = (
+                            "Check the current turn"
+                            if slack in ("scalar", "plugin")
+                            else "already nominated"
+                        )
+                        assert expected in refused[-1]
+                    if slack == "workspace":
+                        (home / "workspace-changed").touch()
                     resume_delivery.set()
+                    await send("a")
+                    await asyncio.wait_for(west.wait(), 5)
+                    await send("a")
+                    # A second release disappears before its turn. The
+                    # confirmed first result must still reach the DM.
+                    await send("removed")
                     correct.set()
-                    await send("a")
-                    await send("a")
                     await wait_for_body("Checked west\n\nSource: ticket")
-                    while (
-                        not revoked
-                        and "Checked west" not in (home / "sent").read_text()
-                    ):
+                    while lookups.count("removed") < 2:
                         await asyncio.sleep(0.1)
                     await asyncio.sleep(0.5)
                     sent = [
@@ -410,13 +425,15 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                         )
                     )
                     assert (
-                        len(turns) == 6 and starts == ["ticket"] and len(writes) == 4
+                        len(turns) == (5 if slack == "native" else 6)
+                        and starts == ["ticket"]
+                        and len(writes) == 4
                     ), (turns, writes)
                     assert plans[-1]["plan"] == [
                         {"content": "Identify overdue jobs", "status": "completed"}
                     ]
                     print(
-                        "Invalid Slack grant prevented the return."
+                        f"Slack return suppressed after {slack} change."
                         if revoked
                         else "Slack thread preserved across restart. One authorized reply and one result."
                     )
@@ -509,17 +526,24 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("archive", nargs="?")
+    parser.add_argument("--independent", action="store_true")
+    parser.add_argument("--plain", action="store_true")
+    parser.add_argument(
+        "--slack",
+        nargs="?",
+        const="intact",
+        choices=["intact", "scalar", "plugin", "native", "workspace"],
+    )
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        args = [
-            arg
-            for arg in sys.argv[1:]
-            if arg not in ("--independent", "--plain", "--slack", "--revoked")
-        ]
         asyncio.run(
             run(
                 Path(directory),
-                args[0] if args else None,
-                "--independent" in sys.argv,
-                "Resume" if "--plain" in sys.argv else "**Resume**",
+                args.archive,
+                args.independent,
+                "Resume" if args.plain else "**Resume**",
+                args.slack,
             )
         )
