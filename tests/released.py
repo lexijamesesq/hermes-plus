@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestServer
 from gateway_restart import gateway
 
 
-async def run(home: Path, archive: str | None, independent: bool) -> None:
+async def run(home: Path, archive: str | None, independent: bool, resume: str) -> None:
     os.environ["HERMES_HOME"] = str(home)
     from cron.jobs import create_job
 
@@ -46,8 +46,8 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
         "self": "PRIVATE_SELF",
         "hold": "LONG_READ",
         "stop": "stop",
-        "note": "do more",
-        "resume": "Resume",
+        "note": "**Resume** after checking",
+        "resume": resume,
         "quiet": "PROSE_ONLY",
     }
 
@@ -398,6 +398,7 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             await asyncio.wait_for(reading.wait(), 8)
             await send("stop", stamp=offline)
             await send("resume", 403, stamp=offline)
+            assert "Further steps are blocked" in bodies()[-1]
             delay.set()
             await send("note")
             await asyncio.sleep(1)
@@ -419,7 +420,12 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
-        args = [arg for arg in sys.argv[1:] if arg != "--independent"]
+        args = [arg for arg in sys.argv[1:] if arg not in ("--independent", "--plain")]
         asyncio.run(
-            run(Path(directory), args[0] if args else None, "--independent" in sys.argv)
+            run(
+                Path(directory),
+                args[0] if args else None,
+                "--independent" in sys.argv,
+                "Resume" if "--plain" in sys.argv else "**Resume**",
+            )
         )

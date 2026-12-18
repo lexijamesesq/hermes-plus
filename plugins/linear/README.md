@@ -65,7 +65,8 @@ the conversation because queued messages can already be visible there.
 This is a supervised candidate. Real retry timestamps, live cancellation,
 unconfirmed writes and crash recovery during work still need qualification.
 Stop blocks further issue steps and requests interruption. Verify outstanding
-reads at the source. Send `Resume` alone to continue. For a failed pickup or
+reads at the source. Send `Resume` alone to continue. Plain text and bold
+text both work. Adding other words keeps work stopped. For a failed pickup or
 missing answer, pause intake and reconcile the issue with the source before
 another attempt. Disable the route and plugin together. Preserve the profile
 and restore the previous pin and configuration only after reconciliation.

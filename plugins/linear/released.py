@@ -149,7 +149,7 @@ class Callback(BasePlatformAdapter):
             token,
             sid,
             "response",
-            "Stop requested. Further issue steps are blocked. Send Resume to continue.",
+            "Further steps are blocked. I requested interruption of the current turn. A read already underway may finish. Send Resume by itself to continue.",
         )
 
     async def receive(self, request: web.Request) -> web.Response:
@@ -212,7 +212,12 @@ class Callback(BasePlatformAdapter):
             if prompt.stop:
                 await self.stop(issue, row, token, key)
                 return web.Response()
-            if row["phase"] == "stopped" and prompt.body.strip().casefold() != "resume":
+            # Linear preserves bold formatting when a user pastes the command.
+            # Match the whole message. Never strip arbitrary Markdown.
+            if row["phase"] == "stopped" and prompt.body.strip().casefold() not in (
+                "resume",
+                "**resume**",
+            ):
                 await self.api.publish(
                     token,
                     sid,
