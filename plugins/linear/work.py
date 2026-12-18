@@ -570,6 +570,8 @@ def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
     ctx.register_middleware("tool_execution", execute)
 
     def add(operation: str, description: str, fields: list[str]) -> None:
+        name = "linear_session_" + operation
+
         async def handler(args: dict[str, Any], session_id: str = "") -> str:
             try:
                 permit = invocation.get()
@@ -605,47 +607,7 @@ def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
             except (RuntimeError, OSError, ProtocolError):
                 return reject("Unconfirmed. Inspect the issue before retrying.")
 
-        schema: dict[str, Any] = {
-            "issue": {"type": "string", "description": "Linear issue UUID"},
-            "plan": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "content": {"type": "string"},
-                        "status": {
-                            "type": "string",
-                            "enum": ["pending", "inProgress", "completed", "canceled"],
-                        },
-                    },
-                    "required": ["content", "status"],
-                    "additionalProperties": False,
-                },
-            },
-        }
-        if operation == "ask":
-            del schema["plan"]
-        for name in fields:
-            schema[name] = {"type": "integer" if name == "revision" else "string"}
-        name = "linear_session_" + operation
-        ctx.register_tool(
-            name=name,
-            toolset="linear-work",
-            is_async=True,
-            handler=handler,
-            schema={
-                "name": name,
-                "description": description
-                + " Publish only issue-safe content."
-                + ("" if operation == "ask" else " Supply the full checklist."),
-                "parameters": {
-                    "type": "object",
-                    "properties": schema,
-                    "required": list(schema),
-                    "additionalProperties": False,
-                },
-            },
-        )
+        register_tool(ctx, operation, description, fields, handler)
 
     add(
         "start",
@@ -666,4 +628,54 @@ def register_work(ctx: "PluginContext", listening: "OperatorControl") -> None:
         "complete",
         "After verifying the result at its source, publish the outcome and evidence using the last accepted revision.",
         ["revision", "result", "evidence"],
+    )
+
+
+def register_tool(
+    ctx: "PluginContext",
+    operation: str,
+    description: str,
+    fields: list[str],
+    handler: Callable[..., Any],
+) -> None:
+    schema: dict[str, Any] = {
+        "issue": {"type": "string", "description": "Linear issue UUID"},
+        "plan": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["pending", "inProgress", "completed", "canceled"],
+                    },
+                },
+                "required": ["content", "status"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    if operation == "ask":
+        del schema["plan"]
+    for name in fields:
+        schema[name] = {"type": "integer" if name == "revision" else "string"}
+    name = "linear_session_" + operation
+    ctx.register_tool(
+        name=name,
+        toolset="linear-work",
+        is_async=True,
+        handler=handler,
+        schema={
+            "name": name,
+            "description": description
+            + " Publish only issue-safe content."
+            + ("" if operation == "ask" else " Supply the full checklist."),
+            "parameters": {
+                "type": "object",
+                "properties": schema,
+                "required": list(schema),
+                "additionalProperties": False,
+            },
+        },
     )

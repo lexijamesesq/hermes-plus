@@ -1,0 +1,483 @@
+"""Issue pickup at turn completion and signed Linear input on a private Hermes platform."""
+
+import asyncio
+import hmac
+import json
+import logging
+import time
+from collections.abc import Callable
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+from aiohttp import ClientSession, web
+from gateway.config import Platform, PlatformConfig
+from gateway.platforms._shared import get_scoped_secret
+from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent
+from gateway.session_context import get_session_env
+
+from . import PLATFORM
+from .client import Linear, Prompt, ProtocolError
+from .credentials import Credentials
+from .work import Change, origin, register_tool, reject, text
+
+if TYPE_CHECKING:
+    from hermes_cli.plugins_context import PluginContext
+
+log = logging.getLogger(__name__)
+current: ContextVar[MessageEvent | None] = ContextVar("linear_event", default=None)
+PRIVATE = "Use the issue tools for public updates. Do not forward private output."
+
+
+class Callback(BasePlatformAdapter):
+    def __init__(
+        self, config: PlatformConfig, ctx: "PluginContext", credentials: Credentials
+    ):
+        super().__init__(config, Platform(PLATFORM))
+        self.ctx = ctx
+        self.credentials = credentials
+        self.runner: web.AppRunner | None = None
+        self.http: ClientSession
+        self.api: Linear
+        self.loop: asyncio.AbstractEventLoop
+        self.active: dict[str, MessageEvent] = {}
+        self.processing: dict[str, asyncio.Task[Any]] = {}
+        self.issues: dict[str, dict[str, Any]] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if not self.credentials.available() or not get_scoped_secret(
+            "LINEAR_SESSION_WEBHOOK_SECRET"
+        ):
+            return False
+        self.operator = text(self.ctx.get_config("operator"))
+        self.app = text(self.ctx.get_config("app"))
+        self.team = text(self.ctx.get_config("team"))
+        self.workspace = text(self.ctx.get_config("workspace"))
+        if (
+            get_scoped_secret("LINEARSESSIONS_ALLOWED_USERS")
+            != f"{self.operator},{self.app}"
+        ):
+            return False
+        self.loop = asyncio.get_running_loop()
+        self.issues = self.ctx.state.get("released", {})
+        app = web.Application()
+        app.router.add_post("/webhooks/linear-session", self.receive)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        await web.TCPSite(
+            self.runner,
+            self.ctx.get_config("callback_host") or "127.0.0.1",
+            int(self.ctx.get_config("callback_port")),
+        ).start()
+        self.http = ClientSession()
+        self.api = Linear(self.http, reject=self.credentials.reject)
+        self._mark_connected()
+        for issue, row in self.issues.items():
+            if row.get("pending"):
+                self.ctx.spawn_task(self.deliver(issue))
+        return True
+
+    async def disconnect(self) -> None:
+        self.active.clear()
+        if self.runner:
+            await self.runner.cleanup()
+            self.runner = None
+        if hasattr(self, "http"):
+            await self.http.close()
+        self._mark_disconnected()
+
+    def save(self, issue: str, row: dict[str, Any]) -> None:
+        updated = {**self.issues, issue: row}
+        self.ctx.state.set("released", updated)
+        self.issues = updated
+
+    def lock(self, issue: str) -> asyncio.Lock:
+        return self.locks.setdefault(issue, asyncio.Lock())
+
+    async def pickup(self, change: Change) -> None:
+        issue = change.issue
+        try:
+            async with self.lock(issue):
+                if issue in self.issues:
+                    return
+                token = await self.credentials.token()
+                if not await self.api.verify(
+                    token, self.workspace, self.app, issue, team=self.team
+                ):
+                    raise ProtocolError("Wrong scope")
+                self.save(issue, {"phase": "creating"})
+                sid = await self.api.start(token, issue)
+                self.save(issue, {"session": sid, "phase": "opening"})
+                await self.api.plan(token, sid, change.steps, title=change.title)
+                await self.api.publish(token, sid, "thought", change.body)
+                self.save(
+                    issue,
+                    dict(
+                        session=sid,
+                        revision=1,
+                        phase="working",
+                        plan=change.steps,
+                        title=change.title,
+                        finding=change.body,
+                        pending="pickup",
+                        seen=[],
+                    ),
+                )
+            await self.deliver(issue)
+        except Exception:
+            log.error("Linear pickup unconfirmed. Inspect the issue before retrying.")
+
+    async def receive(self, request: web.Request) -> web.Response:
+        raw = await request.read()
+        secret = get_scoped_secret("LINEAR_SESSION_WEBHOOK_SECRET")
+        if not secret or not hmac.compare_digest(
+            hmac.digest(secret.encode(), raw, "sha256").hex().encode(),
+            request.headers.get("Linear-Signature", "").encode(),
+        ):
+            raise web.HTTPForbidden()
+        try:
+            data = json.loads(raw)
+            if abs(int(time.time() * 1000) - int(data["webhookTimestamp"])) > 60000:
+                raise web.HTTPForbidden()
+            if data["type"] != "AgentSessionEvent" or data["action"] != "prompted":
+                return web.Response()
+            s = data["agentSession"]
+            a = data["agentActivity"]
+            issue = text(s["issueId"])
+            sid = text(s["id"])
+            key = text(a["id"])
+            if (
+                data["organizationId"],
+                data["appUserId"],
+                s["organizationId"],
+                s["appUserId"],
+                a["agentSessionId"],
+                a["userId"],
+            ) != (
+                self.workspace,
+                self.app,
+                self.workspace,
+                self.app,
+                sid,
+                self.operator,
+            ):
+                return web.Response()
+        except (ValueError, KeyError, TypeError, OverflowError):
+            raise web.HTTPBadRequest() from None
+        if self.issues.get(issue, {}).get("session") != sid:
+            return web.Response()
+        async with self.lock(issue):
+            row = self.issues[issue]
+            if key in row.get("seen", []):
+                return web.Response()
+            token = await self.credentials.token()
+            prompt = await self.api.released(
+                token,
+                workspace=self.workspace,
+                app=self.app,
+                team=self.team,
+                operator=self.operator,
+                issue=issue,
+                session=sid,
+                activity=key,
+            )
+            if not prompt:
+                return web.Response()
+            if prompt.stop:
+                self.active.pop(sid, None)
+                self.save(
+                    issue,
+                    dict(row, phase="stopped", pending=None, seen=[*row["seen"], key]),
+                )
+                await self.handle_message(
+                    self.event(sid, key, self.operator, "/stop", control=True)
+                )
+                await self.api.publish(
+                    token,
+                    sid,
+                    "response",
+                    "Stop requested. Further issue steps are blocked. Send Resume to continue.",
+                )
+                return web.Response()
+            if row["phase"] == "stopped" and prompt.body.strip().casefold() != "resume":
+                await self.api.publish(
+                    token,
+                    sid,
+                    "response",
+                    "Work remains stopped. Send Resume by itself to continue.",
+                )
+                self.save(issue, dict(row, seen=[*row["seen"], key]))
+                return web.Response()
+            if row.get("pending"):
+                raise web.HTTPServiceUnavailable()
+            self.save(
+                issue, dict(row, phase="working", pending=key, seen=[*row["seen"], key])
+            )
+        self.ctx.spawn_task(self.deliver(issue, prompt))
+        return web.Response()
+
+    def event(
+        self, sid: str, key: str, actor: str, body: str, *, control: bool = False
+    ) -> MessageEvent:
+        source = self.build_source(
+            chat_id=sid,
+            chat_type="dm",
+            user_id=actor,
+            is_bot=actor == self.app,
+            message_id=key,
+        )
+        return MessageEvent(
+            source=source,
+            message_id=key,
+            text=body,
+            allow_gateway_control=control,
+            channel_prompt="Continue the issue. Use the supplied revision. Ask only if blocked, then end this turn. Otherwise complete with evidence. "
+            + PRIVATE,
+        )
+
+    async def deliver(self, issue: str, prompt: Prompt | None = None) -> None:
+        # Linear can release a correction before Hermes retires the previous
+        # reply. Wait outside the lock so Stop can still preempt the handoff.
+        previous = self.processing.get(self.issues[issue]["session"])
+        if previous and not previous.done():
+            await asyncio.wait({previous})
+        async with self.lock(issue):
+            row = self.issues[issue]
+            key = row.get("pending")
+            if not key:
+                return
+            sid = row["session"]
+            instruction = "Carry out this plan."
+            if key != "pickup":
+                token = await self.credentials.token()
+                if prompt and prompt.id != key:
+                    return
+                prompt = prompt or await self.api.released(
+                    token,
+                    workspace=self.workspace,
+                    app=self.app,
+                    team=self.team,
+                    operator=self.operator,
+                    issue=issue,
+                    session=sid,
+                    activity=key,
+                )
+                if not prompt or prompt.stop:
+                    return
+                instruction = prompt.body
+                try:
+                    await self.api.acknowledge(token, sid)
+                except ProtocolError:
+                    log.warning(
+                        "Temporary receipt unconfirmed. Continuing the authorized turn."
+                    )
+            context = json.dumps(
+                dict(
+                    issue=issue,
+                    title=row["title"],
+                    finding=row["finding"],
+                    plan=row["plan"],
+                    revision=row["revision"],
+                    instruction=instruction,
+                )
+            )
+            event = self.event(
+                sid, key, self.app if key == "pickup" else self.operator, context
+            )
+            self.active[sid] = event
+            await self.handle_message(event)
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        sid = event.source.chat_id
+        current.set(event if self.active.get(sid) is event else None)
+        worker = asyncio.current_task()
+        if worker and current.get():
+            self.processing[sid] = worker
+
+            def finished(task: asyncio.Task[Any]) -> None:
+                if self.processing.get(sid) is task:
+                    self.processing.pop(sid)
+
+            worker.add_done_callback(finished)
+
+    async def send(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> SendResult:
+        return SendResult(
+            success=False, error=PRIVATE, raw_response={"code": "egress_declined"}
+        )
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, str]:
+        return {"name": "Linear issue", "type": "dm"}
+
+    async def publish(self, change: Change, event: MessageEvent) -> str:
+        issue = change.issue
+        async with self.lock(issue):
+            row = self.issues.get(issue, {})
+            sid = event.source.chat_id
+            if (
+                row.get("session") != sid
+                or self.active.get(sid) is not event
+                or change.revision != row["revision"]
+                or row["phase"] != "working"
+            ):
+                return reject("Stale or unauthorized issue turn")
+            token = await self.credentials.token()
+            if change.steps:
+                await self.api.plan(token, sid, change.steps)
+            kind = (
+                "response"
+                if change.final
+                else "elicitation"
+                if change.asking
+                else "thought"
+            )
+            await self.api.publish(token, sid, kind, change.body)
+            revision = change.revision + 1
+            phase = (
+                "complete"
+                if change.final
+                else "waiting"
+                if change.asking
+                else "working"
+            )
+            self.save(
+                issue,
+                dict(
+                    row,
+                    revision=revision,
+                    phase=phase,
+                    pending=None,
+                    plan=change.steps or row["plan"],
+                ),
+            )
+            if phase != "working":
+                self.active.pop(sid, None)
+            return json.dumps(dict(accepted=True, revision=revision))
+
+
+def register_callback(ctx: "PluginContext") -> None:
+    credentials = Credentials(ctx.get_config("credential_provider"))
+    adapter: Callback | None = None
+    nominations: dict[tuple[str, str], Change] = {}
+
+    def make(config: PlatformConfig) -> Callback:
+        nonlocal adapter
+        adapter = Callback(config, ctx, credentials)
+        return adapter
+
+    def finish(
+        session_id: str,
+        task_id: str,
+        completed: bool,
+        failed: bool,
+        interrupted: bool,
+        **_: Any,
+    ) -> None:
+        change = nominations.pop((session_id, task_id), None)
+        if (
+            adapter
+            and adapter.runner
+            and change
+            and completed
+            and not failed
+            and not interrupted
+        ):
+            adapter.loop.call_soon_threadsafe(ctx.spawn_task, adapter.pickup(change))
+
+    ctx.register_hook("on_session_end", finish)
+    ctx.register_platform(
+        name=PLATFORM,
+        label="Linear sessions",
+        adapter_factory=make,
+        check_fn=lambda: True,
+        allowed_users_env="LINEARSESSIONS_ALLOWED_USERS",
+        allowlist_suppresses_pairing=True,
+        is_connected=lambda config: credentials.available(),
+        validate_target_ref_fn=lambda _: PRIVATE,
+    )
+
+    def execute(
+        tool_name: str, args: dict[str, Any], next_call: Callable[[], Any], **_: Any
+    ) -> Any:
+        if get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM:
+            event = current.get()
+            if (
+                not event
+                or not adapter
+                or adapter.active.get(event.source.chat_id) is not event
+            ):
+                return reject("No active issue")
+            if tool_name not in (
+                "linear_session_ask",
+                "linear_session_update",
+                "linear_session_complete",
+                "tool_search",
+                "tool_describe",
+                "tool_call",
+            ) and tool_name not in (ctx.get_config("verification_tools") or []):
+                return reject("Only configured reads are available")
+        return next_call()
+
+    ctx.register_middleware("tool_execution", execute)
+
+    def add(op: str, description: str, fields: list[str]) -> None:
+        async def handler(
+            args: dict[str, Any], session_id: str = "", task_id: str = "", **_: Any
+        ) -> str:
+            try:
+                if (
+                    adapter is None
+                    or adapter.runner is None
+                    or ctx.in_delegated_child(include_subprocesses=True)
+                    or ctx.fork_origin()
+                ):
+                    return reject("No dedicated gateway")
+                change = Change.parse(op, args)
+                event = current.get()
+                if (
+                    op == "start"
+                    and get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM
+                ):
+                    origin(ctx, session_id)
+                    key = (text(session_id), text(task_id))
+                    if key in nominations or change.issue in adapter.issues:
+                        return reject("Issue already nominated")
+                    nominations[key] = change
+                    return json.dumps(
+                        {
+                            "nominated": True,
+                            "instruction": "End the turn. Issue work begins after this turn succeeds.",
+                        }
+                    )
+                if not event or op == "start":
+                    return reject("Use the private issue turn")
+                future = asyncio.run_coroutine_threadsafe(
+                    adapter.publish(change, event), adapter.loop
+                )
+                return await asyncio.wrap_future(future)
+            except Exception:
+                return reject(
+                    "Cannot confirm this request. Check Linear before retrying."
+                )
+
+        register_tool(ctx, op, description, fields, handler)
+
+    add(
+        "start",
+        "Nominate one issue. Leave issue work to its private conversation.",
+        ["title", "finding"],
+    )
+    add("ask", "Ask a necessary question and end this turn.", ["revision", "question"])
+    add("update", "Report material progress.", ["revision", "progress"])
+    add(
+        "complete",
+        "Publish the verified outcome and evidence.",
+        ["revision", "result", "evidence"],
+    )

@@ -46,8 +46,12 @@ async def gateway(home: Path, endpoint: str) -> AsyncIterator[None]:
             "HOME": str(home),
             "HERMES_HOME": str(home),
             "LANG": "C.UTF-8",
-            "LINEARSESSIONS_ALLOWED_USERS": "operator",
+            "LINEARSESSIONS_ALLOWED_USERS": "operator,app"
+            if "callback_port" in (home / "config.yaml").read_text()
+            else "operator",
             "LINEAR_AGENT_TOKEN": "synthetic",
+            "LINEAR_SESSION_WEBHOOK_SECRET": "synthetic-signature",
+            "PYTHONPATH": "/opt/hermes",
         },
     )
     try:

@@ -10,6 +10,12 @@ PLATFORM = "linearsessions"
 
 
 def register(ctx: "PluginContext") -> None:
+    if ctx.get_config("callback_port") is not None:
+        from .released import register_callback
+
+        register_callback(ctx)
+        return
+
     from .work import register_work
     from .steering import register as register_steering
 

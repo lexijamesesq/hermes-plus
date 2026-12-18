@@ -49,7 +49,18 @@ a human approval step. The deployment supplies identity grants and disclosure
 policy. The plugin checks identity and shape. Only the source system can
 confirm that the reported work happened.
 
-The originating turn can publish until the agent asks or the designated
+The signed callback pilot transfers ownership at successful turn completion.
+Hermes owns the scheduled job, private session, history and interruption.
+Linear owns release order. A readable prompt may still be queued. Only the
+named activity from a signed event can enter a turn. Hermes's generic
+webhook route can suppress an identical retry after failed destination
+storage. Use the documented platform callback pattern until the shared
+route can establish both origin and successful delivery before deduplication.
+The pilot uses the existing provider and public issue tools. The previous
+path stays available for rollback during qualification. Retire it when the
+callback passes live acceptance and outstanding sessions are reconciled.
+
+In the earlier polling pilot the originating turn can publish until the agent asks or the designated
 operator intervenes. The plugin verifies the Linear session and sender,
 reserves the message and supplies issue context to a private Hermes turn.
 The turn gets authority only for that issue. The origin cannot race it

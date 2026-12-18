@@ -1,4 +1,4 @@
-HERMES := nousresearch/hermes-agent:v1.0.2@sha256:08cb9e4a747055943ab6e7d9c3940c1a622cd032e7bf2f0c63cf9afcb080158a
+HERMES := nousresearch/hermes-agent:v1.0.6@sha256:31757ca295c4f050a47c2712bf9f2dcb5bc5d0ce3478c9709aa730d81388638b
 # Hosted runners can exhaust Docker Hub authentication limits.
 ifeq ($(GITHUB_ACTIONS),true)
 HERMES := mirror.gcr.io/$(HERMES)
@@ -11,7 +11,7 @@ RUN := docker run --rm --network none --cap-drop ALL --security-opt no-new-privi
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 
 .PHONY: verify unit installed package consumer consumer-smoke typecheck validate
-verify: unit validate installed typecheck
+verify: unit validate released installed typecheck
 
 validate:
 	$(RUN) $(SOURCE) --user hermes $(HERMES) -m hermes_cli.main plugins validate /work/plugins/linear
@@ -32,6 +32,7 @@ package:
 # Both targets use the same archive and offline Hermes environment.
 consumer: SCENARIO := --archive
 consumer-smoke: SCENARIO := issue-work
+consumer: consumer-released
 consumer consumer-smoke: package
 	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
@@ -40,3 +41,14 @@ consumer consumer-smoke: package
 typecheck:
 	image=$$(docker build --quiet --build-arg HERMES=$(HERMES) checks) && \
 	$(RUN) $(SOURCE) "$$image" -m mypy --cache-dir=/tmp/mypy --follow-imports=silent --strict plugins tests
+
+.PHONY: released
+released:
+	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py
+	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --independent
+
+.PHONY: consumer-released
+consumer-released: package
+	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
+		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+		$(HERMES) tests/released.py /work/linear.tar.gz

@@ -15,7 +15,7 @@ OUTCOMES = ("It finished with the change", "It finished without the change", "No
 VERIFY = """
 query Verify($issue: String!) {
   viewer { id app active organization { id } }
-  issue(id: $issue) { id archivedAt }
+  issue(id: $issue) { id archivedAt team { id } }
 }
 """
 
@@ -204,11 +204,20 @@ class Linear:
             raise ProtocolError("Linear did not confirm the operation")
         return result
 
-    async def verify(self, token: str, workspace: str, app: str, issue: str) -> bool:
+    async def verify(
+        self,
+        token: str,
+        workspace: str,
+        app: str,
+        issue: str,
+        *,
+        team: str | None = None,
+    ) -> bool:
         data = await self._request(token, VERIFY, {"issue": issue}, None)
         return (
             self.in_scope(data, data.get("issue"), workspace, app, issue)
             and data["issue"]["archivedAt"] is None
+            and (team is None or data["issue"]["team"]["id"] == team)
         )
 
     @staticmethod
@@ -471,3 +480,70 @@ class Linear:
             except (TypeError, KeyError, ValueError):
                 raise ProtocolError("Incomplete conversation response") from None
         raise ProtocolError("Conversation exceeds the polling limit")
+
+    async def released(
+        self,
+        token: str,
+        *,
+        workspace: str,
+        app: str,
+        team: str,
+        issue: str,
+        session: str,
+        activity: str,
+        operator: str,
+    ) -> Prompt | None:
+        """Read exactly the released activity, never a neighboring queued prompt."""
+        query = """
+        query Released($session: String!, $activity: ID!) {
+          viewer { id active app organization { id } }
+          agentActivities(first: 2, filter: {
+            agentSessionId: {eq: $session}, id: {eq: $activity}
+          }) {
+            nodes {
+              id archivedAt signal user { id active app } promptAuthor { id }
+              agentSession {
+                id archivedAt dismissedAt appUser { id }
+                issue { id archivedAt team { id } }
+              }
+              content { __typename ... on AgentActivityPromptContent { body } }
+            }
+          }
+        }
+        """
+        data = await self._request(
+            token, query, {"session": session, "activity": activity}, None
+        )
+        try:
+            nodes = data["agentActivities"]["nodes"]
+            if not isinstance(nodes, list) or len(nodes) != 1:
+                return None
+            row = nodes[0]
+            parent = row["agentSession"]
+            target = parent["issue"]
+            user = row["user"]
+            if (
+                not self.in_scope(data, target, workspace, app, issue)
+                or target["team"]["id"] != team
+                or parent["id"] != session
+                or parent["appUser"]["id"] != app
+                or _closed(parent, target["archivedAt"])
+                or row["id"] != activity
+                or row["archivedAt"] is not None
+                or user["app"] is not False
+                or user["active"] is not True
+                or user["id"] != operator
+                or row["promptAuthor"]["id"] != operator
+                or row["content"]["__typename"] != "AgentActivityPromptContent"
+            ):
+                return None
+            body = row["content"]["body"]
+            if (
+                not isinstance(body, str)
+                or not body.strip()
+                and row["signal"] != "stop"
+            ):
+                return None
+            return Prompt(activity, row["signal"] == "stop", body)
+        except (TypeError, KeyError):
+            raise ProtocolError("Incomplete released activity") from None
