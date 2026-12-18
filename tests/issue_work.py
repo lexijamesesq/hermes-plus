@@ -79,11 +79,12 @@ async def exercise(
 
         return await asyncio.to_thread(dispatch)
 
-    def writes() -> list[dict[str, Any]]:
+    def writes(*, temporary: bool = False) -> list[dict[str, Any]]:
         return [
             {k: v for k, v in r["variables"]["input"].items() if k != "id"}
             for r in records
             if "mutation" in r["query"]
+            and bool(r["variables"]["input"].get("ephemeral")) == temporary
         ]
 
     initial = [
@@ -984,6 +985,11 @@ async def exercise(
         try:
             if restoring:
                 replay = await asyncio.wait_for(queued.get(), 12)
+                temporary = writes(temporary=True)
+                assert len(temporary) == 1, "Reply queued without a visible receipt"
+                assert temporary[0]["agentSessionId"] == "chat"
+                assert temporary[0]["content"]["type"] == "thought"
+                assert "Check west only" not in str(temporary)
                 restoring = False
                 await adapter.handle_message(replay)
             body, response = await asyncio.wait_for(events.get(), 12)
@@ -1020,6 +1026,7 @@ async def exercise(
                 )
             )
             assert seen == ["answer", "clarify"]
+            assert len(writes(temporary=True)) == 2
             assert writes()[-1]["content"] == dict(
                 type="response", body="west queue checked\n\nOverdue jobs in west: 0"
             )

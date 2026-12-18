@@ -143,6 +143,11 @@ or pending instruction blocks new changes. A tool that already started
 can still finish. Only explicitly configured verification tools may read
 through a gap in connectivity.
 
+When Hermes queues a reply for a turn, it sends a temporary receipt to
+the same session. Linear replaces it with the next agent activity. It
+confirms receipt only. The listener waits up to two seconds for this
+extra request and skips retries. Normal rate limits still apply.
+
 The listener aims to check active work every five seconds. Each round
 includes up to two due idle issues. These become eligible after ten seconds
 without webhooks or one minute with them. A larger backlog takes longer.
