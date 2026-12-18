@@ -34,6 +34,7 @@ async def exercise(
         ended: bool = False,
         stopped: bool = False,
         during_turn: Callable[[], None] | None = None,
+        before_tool: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         def dispatch() -> dict[str, Any]:
             tokens = set_session_vars(
@@ -56,6 +57,8 @@ async def exercise(
                     invoke_hook("post_llm_call", session_id=sid, turn_id="turn")
                 if stopped:
                     invoke_hook("agent_loop_stopped", session_key="room")
+                if before_tool:
+                    before_tool()
                 raw = (
                     run_tool_execution_middleware(
                         name,
@@ -897,6 +900,22 @@ async def exercise(
 
         queued: asyncio.Queue[Any] = asyncio.Queue()
         restoring = case == "issue-question"
+        queue_changes: list[str] = []
+        refused_plan: dict[str, Any] = {}
+
+        def attempt_change() -> None:
+            def write(args: dict[str, Any]) -> str:
+                queue_changes.append("changed")
+                return '{"success":true}'
+
+            run_tool_execution_middleware(
+                "write_fixture",
+                {},
+                write,
+                session_id="linear",
+                turn_id="turn",
+                tool_call_id="change",
+            )
 
         async def answer(event: Any) -> str | None:
             if restoring:
@@ -905,7 +924,7 @@ async def exercise(
             seen.append(event.message_id)
             body = event.text
             context = json.loads(body)
-            if event.message_id == "answer":
+            if event.message_id in ("answer", "silent"):
                 response = await call(
                     "update",
                     dict(
@@ -926,12 +945,32 @@ async def exercise(
                     for row in context["history"]
                     if "operator" in row
                 )
-                overdue_only = context["instruction"] == "Only overdue jobs"
+                overdue_only = "Only overdue jobs" in body
                 count = sum(
                     1
                     for site, late in jobs
                     if site == region and (late or not overdue_only)
                 )
+                evidence = f"Overdue jobs in {region}: {count}"
+                if context["instruction"] == "Include sample size":
+                    evidence += f" of {len(jobs)}"
+                    if case == "issue-question":
+                        refused_plan.update(
+                            await call(
+                                "complete",
+                                dict(
+                                    issue="issue",
+                                    revision=context["revision"],
+                                    plan=context["plan"]
+                                    + [dict(content="New job", status="completed")],
+                                    result="New work",
+                                    evidence="No evidence",
+                                ),
+                                sid="linear",
+                                actor="operator",
+                                message=event.message_id,
+                            )
+                        )
                 response = await call(
                     "complete",
                     dict(
@@ -939,11 +978,12 @@ async def exercise(
                         revision=context["revision"],
                         plan=[dict(step, status="completed") for step in revised],
                         result=f"{region} queue checked",
-                        evidence=f"Overdue jobs in {region}: {count}",
+                        evidence=evidence,
                     ),
                     sid="linear",
                     actor="operator",
                     message=event.message_id,
+                    before_tool=attempt_change,
                 )
             await events.put((body, response))
             return "PRIVATE_MODEL_TEXT"
@@ -1015,7 +1055,9 @@ async def exercise(
             next_prompt["content"]["body"] = "Only overdue jobs"
             prompts.insert(0, next_prompt)
             body, response = await asyncio.wait_for(events.get(), 12)
-            assert response.get("accepted"), response
+            assert bool(response.get("accepted")) == (case == "issue-question"), (
+                response
+            )
             assert all(
                 value in body
                 for value in (
@@ -1030,6 +1072,39 @@ async def exercise(
             assert writes()[-1]["content"] == dict(
                 type="response", body="west queue checked\n\nOverdue jobs in west: 0"
             )
+            body, response = await asyncio.wait_for(events.get(), 15)
+            assert response.get("accepted"), response
+            assert seen == ["answer", "clarify", "late"]
+            assert queue_changes == ["changed"], "A correction repeated the action"
+            assert "Overdue jobs in west: 0" in body and start["finding"] in body
+            assert writes()[-1]["content"]["body"].endswith("0 of 2")
+            if case == "issue-question":
+                assert not refused_plan["accepted"]
+                assert "original checklist" in refused_plan["error"]
+                assert "progress update" not in refused_plan["error"]
+                # The model tries a new plan and leaves without a revised result.
+                prompts.insert(0, prompt("silent"))
+                _, refused = await asyncio.wait_for(events.get(), 12)
+                assert not refused.get("accepted")
+                async with asyncio.timeout(12):
+                    while writes()[-1]["content"]["type"] != "elicitation":
+                        await asyncio.sleep(0.05)
+                assert "no revised result" in writes()[-1]["content"]["body"]
+            else:
+                # After a clean check even a reconnect must leave the issue retired.
+                (state,) = [
+                    f for f in home.rglob("state.json") if "issue:" in f.read_text()
+                ]
+                async with asyncio.timeout(12):
+                    while "Include sample size" in state.read_text():
+                        await asyncio.sleep(0.05)
+                assert start["finding"] not in state.read_text()
+                await adapter.disconnect()
+                before = len(records)
+                prompts.insert(0, prompt("after-retirement"))
+                assert await adapter.connect()
+                await asyncio.sleep(1)
+                assert len(records) == before and events.empty()
             assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
             assert "PRIVATE_MODEL_TEXT" not in json.dumps(records)
         finally:

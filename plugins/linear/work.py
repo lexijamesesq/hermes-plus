@@ -170,8 +170,7 @@ def confirm(saved: dict[str, Any], change: Change) -> None:
         saved.pop("interrupted", None)
         saved.pop("retry", None)
     if change.final:
-        for key in ("history", "plan", "title", "seen"):
-            saved.pop(key, None)
+        saved["history"].append({"result": change.body})
     elif not change.title:
         kind = "question" if change.asking else "progress"
         saved["history"].append({kind: change.body})
@@ -260,6 +259,14 @@ async def submit(
             return reject(
                 "This profile already completed the issue. Starting it again is unsupported."
             )
+        if saved.get("finalizing") and (
+            not change.final
+            or saved["plan"] != [{"content": c, "status": s} for c, s in change.steps]
+        ):
+            return reject(
+                "Use linear_session_complete with the original checklist unchanged. "
+                "Report the correction or explain which new work is still needed."
+            )
         if saved.get("reserved") or saved.get("message") != (
             mark.message if mark else None
         ):
@@ -343,7 +350,11 @@ async def submit(
                 ):
                     return reject("Activity unconfirmed. Do not repeat it.")
             else:
-                if phase != "planned" and not change.asking:
+                if (
+                    phase != "planned"
+                    and not change.asking
+                    and not saved.get("finalizing")
+                ):
                     if not await allow_write():
                         return reject("Review Linear input or changed access")
                     if phase == "planning":
@@ -364,6 +375,13 @@ async def submit(
                 if not await allow_write():
                     return reject("Review Linear input or changed access")
                 saved["activity"] = str(uuid4())
+                if change.final:
+                    # Even an ambiguous response must not reopen tool access.
+                    saved["finalizing"] = True
+                    # The plan was confirmed separately, even if the result is lost.
+                    saved["plan"] = [
+                        {"content": c, "status": s} for c, s in change.steps
+                    ]
                 checkpoint("publishing")
                 await api.publish(
                     token,

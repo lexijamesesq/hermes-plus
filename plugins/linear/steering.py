@@ -189,6 +189,8 @@ def authorize_tool(
             return None
         if read_only:
             return ""
+        if saved.get("finalizing"):
+            return None
         if not control.current(key, ctx.get_config("operator")):
             saved["missed_control"] = True
             store.set(key, saved)
@@ -265,7 +267,12 @@ def reserve(
     ] or [current]
     mode: Mode = "work"
     recovery: dict[str, Any] = {}
-    if "interrupted" in saved:
+    if saved.get("finalizing"):
+        recovery["recovery"] = (
+            "The work has ended. Use only read-only checks. Do not repeat actions. "
+            "Use linear_session_complete with the original checklist unchanged. Correct the result or explain the limitation."
+        )
+    elif "interrupted" in saved:
         recovery["interrupted"] = list(saved.get("interrupted", {}).values())
         answers = [p.body.strip() for p in replies if p.body.strip() in OUTCOMES]
         if saved["phase"] == "waiting" and not lost:
@@ -572,7 +579,8 @@ class Steering(BasePlatformAdapter):
         if (
             not saved
             or not saved.get("session")
-            or saved.get("phase") in ("done", "closed")
+            or saved.get("phase") == "closed"
+            or (saved.get("phase") == "done" and not saved.get("finalizing"))
         ):
             return
         issue = saved.get("issue")
@@ -629,9 +637,17 @@ class Steering(BasePlatformAdapter):
                 or (saved["phase"] == "open" and saved["pickup"] != GATEWAY_RUN)
             )
         )
+        unanswered = (
+            saved.get("finalizing")
+            and saved["phase"] == "open"
+            and sid not in self.active
+            and not lost
+            and not replies
+        )
         if (
             not replies
-            and saved["phase"] != "publishing"
+            and not unanswered
+            and saved["phase"] not in ("publishing", "done")
             and not unattended
             and not saved.get("missed_control")
             and not saved.get("notice")
@@ -647,6 +663,13 @@ class Steering(BasePlatformAdapter):
             if not try_lock(lock.fileno()):
                 return
             if store.get(key) != saved:
+                return
+            # Retire only after a successful read following publication. A
+            # correction may have crossed the final mutation in either order.
+            if saved["phase"] == "done" and not replies:
+                for field in ("history", "plan", "title", "seen", "finalizing"):
+                    saved.pop(field, None)
+                store.set(key, saved)
                 return
             # A known session can receive input before the first finding lands.
             guidance = "Send Resume by itself in this session to continue."
@@ -773,6 +796,16 @@ class Steering(BasePlatformAdapter):
                     raise ProtocolError("Unconfirmed control notice")
                 del saved["notice"]
                 store.set(key, saved)
+                return
+            if unanswered:
+                saved["phase"] = "waiting"
+                await self.notify(
+                    api,
+                    token,
+                    key,
+                    saved,
+                    "The follow-up ended with no revised result. Reply here to check the answer again. No new actions will run.",
+                )
                 return
             if unattended and not replies:
                 # No private turn exists to discard. An authorized reply can
