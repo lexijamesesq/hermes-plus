@@ -252,7 +252,8 @@ after completion. The listener keeps the conversation until it checks for
 input once more after a confirmed result. Failed reads retry under the
 usual provider limits. A correction visible through that check can amend
 the answer in the same session. Only configured read-only checks and a
-revised result are available. Stop still takes priority. Once a check
+revised result are available. If the turn ends without a revised answer,
+the listener asks for direction. Stop still takes priority. Once a check
 finds no new instructions, the listener drops the conversation and stops
 reading that issue. Later messages cannot reopen it.
 

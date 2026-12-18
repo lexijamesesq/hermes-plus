@@ -637,8 +637,16 @@ class Steering(BasePlatformAdapter):
                 or (saved["phase"] == "open" and saved["pickup"] != GATEWAY_RUN)
             )
         )
+        unanswered = (
+            saved.get("finalizing")
+            and saved["phase"] == "open"
+            and sid not in self.active
+            and not lost
+            and not replies
+        )
         if (
             not replies
+            and not unanswered
             and saved["phase"] not in ("publishing", "done")
             and not unattended
             and not saved.get("missed_control")
@@ -788,6 +796,16 @@ class Steering(BasePlatformAdapter):
                     raise ProtocolError("Unconfirmed control notice")
                 del saved["notice"]
                 store.set(key, saved)
+                return
+            if unanswered:
+                saved["phase"] = "waiting"
+                await self.notify(
+                    api,
+                    token,
+                    key,
+                    saved,
+                    "The follow-up ended with no revised result. Reply here to check the answer again. No new actions will run.",
+                )
                 return
             if unattended and not replies:
                 # No private turn exists to discard. An authorized reply can

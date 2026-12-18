@@ -923,7 +923,7 @@ async def exercise(
             seen.append(event.message_id)
             body = event.text
             context = json.loads(body)
-            if event.message_id == "answer":
+            if event.message_id in ("answer", "silent"):
                 response = await call(
                     "update",
                     dict(
@@ -1060,6 +1060,15 @@ async def exercise(
             assert queue_changes == ["changed"], "A correction repeated the action"
             assert "Overdue jobs in west: 0" in body and start["finding"] in body
             assert writes()[-1]["content"]["body"].endswith("0 of 2")
+            if case == "issue-question":
+                # The model tries a new plan and leaves without a revised result.
+                prompts.insert(0, prompt("silent"))
+                _, refused = await asyncio.wait_for(events.get(), 12)
+                assert not refused.get("accepted")
+                async with asyncio.timeout(12):
+                    while writes()[-1]["content"]["type"] != "elicitation":
+                        await asyncio.sleep(0.05)
+                assert "no revised result" in writes()[-1]["content"]["body"]
             assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
             assert "PRIVATE_MODEL_TEXT" not in json.dumps(records)
         finally:
