@@ -218,7 +218,11 @@ def token(rejected=None):
         elif "agentSessionUpdate" in query:
             if case == "issue-ended-pickup":
                 return web.Response(status=503)
-            if case in ("issue-plan-input", "issue-progress-input"):
+            if case in (
+                "issue-plan-input",
+                "issue-progress-input",
+                "issue-unsettled-progress",
+            ):
                 count = sum("agentSessionUpdate" in row["query"] for row in records)
                 if count == (1 if case == "issue-plan-input" else 2):
                     return web.Response(status=503)
@@ -396,6 +400,7 @@ if __name__ == "__main__":
         "issue-ended-pickup",
         "issue-plan-input",
         "issue-progress-input",
+        "issue-unsettled-progress",
         "issue-notice-input",
         "issue-approval",
         "issue-recover",

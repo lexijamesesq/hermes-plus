@@ -477,6 +477,57 @@ async def exercise(
     progress = dict(
         issue="issue", plan=revised, progress="Three jobs remain", revision=1
     )
+    if case == "issue-unsettled-progress":
+        listener = platform_registry.create_adapter(
+            "linearsessions", PlatformConfig(enabled=True, typing_indicator=False)
+        )
+        assert listener
+        attempts: list[str] = []
+        reports: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+
+        def attempt() -> None:
+            def change(args: dict[str, Any]) -> str:
+                attempts.append("started")
+                raise asyncio.CancelledError
+
+            try:
+                run_tool_execution_middleware(
+                    "write_fixture",
+                    {},
+                    change,
+                    session_id="linear",
+                    turn_id="turn",
+                    tool_call_id="action",
+                )
+            except asyncio.CancelledError:
+                pass
+
+        async def report(event: Any) -> None:
+            context = json.loads(event.text)
+            result = await call(
+                "update",
+                dict(progress, revision=context["revision"]),
+                sid="linear",
+                actor="operator",
+                message=event.message_id,
+                before_tool=attempt,
+            )
+            await reports.put((event.text, result))
+
+        listener.set_message_handler(report)
+        prompts.insert(0, prompt("first"))
+        assert await listener.connect()
+        try:
+            _, first = await asyncio.wait_for(reports.get(), 12)
+            assert not first.get("accepted") and attempts == ["started"]
+            assert len(writes()) == 4, "The progress checklist must reach Linear"
+            prompts.insert(0, prompt("next"))
+            body, _ = await asyncio.wait_for(reports.get(), 15)
+            assert attempts == ["started"], "A reply repeated an unresolved change"
+            assert "write_fixture" in body and "Verify" in body
+        finally:
+            await listener.disconnect()
+        return
     if case in (
         "issue-resume",
         "issue-continue",
