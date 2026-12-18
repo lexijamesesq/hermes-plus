@@ -46,8 +46,8 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
         "self": "PRIVATE_SELF",
         "hold": "LONG_READ",
         "stop": "stop",
-        "note": "do more",
-        "resume": "Resume",
+        "note": "**Resume** after checking",
+        "resume": "**Resume**",
         "quiet": "PROSE_ONLY",
     }
 
@@ -398,6 +398,7 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             await asyncio.wait_for(reading.wait(), 8)
             await send("stop", stamp=offline)
             await send("resume", 403, stamp=offline)
+            assert "Further steps are blocked" in bodies()[-1]
             delay.set()
             await send("note")
             await asyncio.sleep(1)
