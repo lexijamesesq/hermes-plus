@@ -55,9 +55,10 @@ outstanding replies. Ordinary channel sends are refused and can produce
 local delivery warnings.
 
 A reply sent during downtime requires a signed redelivery from Linear.
-The normal timestamp window is one minute. Only an unanswered question
-can accept an older signature from between the question and reconnect,
-for up to eight hours. The same identity checks and activity deduplication
+The normal timestamp window is one minute. A signed retry can instead
+fall between the most recent question and reconnect, for up to eight
+hours. This covers multiple released replies during the same outage.
+Stop closes that interval so an old Resume cannot reopen the session. The same identity checks and activity deduplication
 apply. An expired or undelivered webhook cannot be recovered by reading
 the conversation because queued messages can already be visible there.
 

@@ -42,6 +42,7 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
         "removed": "PRIVATE_REMOVED",
         "a": "COMPARE_WEST",
         "b": "ONLY_OVERDUE",
+        "failed": "PRIVATE_FAILED",
         "self": "PRIVATE_SELF",
         "hold": "LONG_READ",
         "stop": "stop",
@@ -81,6 +82,10 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             )
             key = args["activity"]
             lookups.append(key)
+            if key == "failed" and lookups.count(key) > 1:
+                return web.Response(status=503)
+            if key == "b" and lookups.count(key) == 2:
+                return web.Response(status=503)
             if key == "removed" and lookups.count(key) > 1:
                 return web.json_response(
                     {"data": dict(viewer=viewer, agentActivities=dict(nodes=[]))}
@@ -327,14 +332,15 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             assert len(turns) == 2 and "FINDING_TEST" in turns[1]
             await asyncio.sleep(1)
         offline = int(time.time() * 1000)
-        try:
-            await send("a", stamp=offline)
-        except ConnectionRefusedError:
-            pass
-        except OSError as exc:
-            assert exc.errno == 111
-        else:
-            raise AssertionError("Expected an offline gateway")
+        for key in ("a", "b", "stop"):
+            try:
+                await send(key, stamp=offline)
+            except ConnectionRefusedError:
+                pass
+            except OSError as exc:
+                assert exc.errno == 111
+            else:
+                raise AssertionError("Expected an offline gateway")
         # Retry the same signed bytes after Linear's first retry interval.
         await asyncio.sleep(61)
         async with gateway(home, endpoint):
@@ -366,15 +372,23 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
         resume_delivery.set()
         async with gateway(home, endpoint):
             await asyncio.wait_for(west.wait(), 20)
-            await send("a", 403, stamp=offline)
             await send("a")
             assert len(turns) == 3 and "COMPARE_WEST" in turns[-1]
             await send("removed")
-            await send("b")
+            await send("failed")
+            await send("b", stamp=offline)
+            await send("a", stamp=offline)
             await send("b")
             correct.set()
             await wait_for_body("Checked west\n\nSource: ticket")
             await wait_for_body("Zero overdue\n\nSource: ticket")
+            assert lookups.count("failed") == 3 and lookups.count("b") == 3
+            assert (
+                bodies().count(
+                    "Could not confirm this reply. Send a follow-up to continue."
+                )
+                == 1
+            )
             await send("quiet")
             await wait_for_body(
                 "The turn ended without a public result. Send a follow-up here to continue."
@@ -382,7 +396,8 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             assert writes[-1]["content"]["type"] == "error"
             await send("hold")
             await asyncio.wait_for(reading.wait(), 8)
-            await send("stop")
+            await send("stop", stamp=offline)
+            await send("resume", 403, stamp=offline)
             delay.set()
             await send("note")
             await asyncio.sleep(1)

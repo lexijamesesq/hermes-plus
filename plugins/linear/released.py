@@ -141,7 +141,7 @@ class Callback(BasePlatformAdapter):
     async def stop(self, issue: str, row: dict[str, Any], token: str, key: str) -> None:
         sid = row["session"]
         self.active.pop(sid, None)
-        self.save(issue, dict(row, phase="stopped", pending=[]))
+        self.save(issue, dict(row, phase="stopped", pending=[], asked_at=None))
         await self.handle_message(
             self.event(sid, key, self.operator, "/stop", control=True)
         )
@@ -193,12 +193,13 @@ class Callback(BasePlatformAdapter):
         async with self.lock(issue):
             row = self.issues[issue]
             age = int(time.time() * 1000) - stamp
-            # A signed retry can retain the original timestamp. Only bridge
-            # downtime for the still-open question on this exact session.
+            # Multiple releases can share an outage. Keep the signed retry
+            # interval independent of turn progress. Stop closes it.
+            asked_at = row.get("asked_at")
             if abs(age) > 60000 and not (
-                row["phase"] == "waiting"
-                and row["asked_at"] <= stamp <= self.connected_at
-                and age <= 8 * 3600000
+                asked_at is not None
+                and asked_at <= stamp <= self.connected_at
+                and 0 < age <= 8 * 3600000
             ):
                 raise web.HTTPForbidden()
             if key in row["seen"]:
