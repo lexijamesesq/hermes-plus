@@ -385,3 +385,79 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
                 self.assertRaises(ProtocolError),
             ):
                 await verify(viewer, target)
+
+    async def test_released_identity_and_team(self) -> None:
+        viewer = dict(id="app", app=True, active=True, organization={"id": "workspace"})
+        issue = dict(id="issue", archivedAt=None, team={"id": "team"})
+        for team in ("team", "other"):
+            self.responses.append(
+                web.json_response({"data": dict(viewer=viewer, issue=issue)})
+            )
+            self.assertEqual(
+                await self.client.verify(
+                    "token", "workspace", "app", "issue", team=team
+                ),
+                team == "team",
+            )
+
+        user = dict(id="person", active=True, app=False)
+        session = dict(
+            id="session", appUser=viewer, archivedAt=None, dismissedAt=None, issue=issue
+        )
+        content = {"__typename": "AgentActivityPromptContent", "body": "check"}
+        item = dict(
+            id="activity",
+            agentSession=session,
+            user=user,
+            promptAuthor=user,
+            archivedAt=None,
+            content=content,
+            signal=None,
+        )
+
+        async def read(*nodes: dict[str, Any]) -> Prompt | None:
+            self.responses.append(
+                web.json_response(
+                    {"data": dict(viewer=viewer, agentActivities=dict(nodes=nodes))}
+                )
+            )
+            return await self.client.released(
+                "token",
+                workspace="workspace",
+                team="team",
+                app="app",
+                issue="issue",
+                session="session",
+                activity="activity",
+                operator="person",
+            )
+
+        self.assertEqual(await read(item), Prompt("activity", False, "check"))
+        self.assertIsNone(await read())
+        self.assertIsNone(await read(item, item))
+        archived = "2026-01-01T00:00:00Z"
+        variants: dict[str, dict[str, Any]] = {
+            "activity": dict(id="other"),
+            "author": dict(promptAuthor={"id": "other"}),
+            "sender": dict(user=dict(user, id="other")),
+            "inactive": dict(user=dict(user, active=False)),
+            "bot": dict(user=dict(user, app=True)),
+            "archived": dict(archivedAt=archived),
+            "content": dict(
+                content=dict(content, __typename="AgentActivityResponseContent")
+            ),
+            "session": dict(agentSession=dict(session, id="other")),
+            "dismissed": dict(agentSession=dict(session, dismissedAt=archived)),
+            "archived session": dict(agentSession=dict(session, archivedAt=archived)),
+            "app": dict(agentSession=dict(session, appUser={"id": "other"})),
+            "issue": dict(agentSession=dict(session, issue=dict(issue, id="other"))),
+            "team": dict(
+                agentSession=dict(session, issue=dict(issue, team={"id": "other"}))
+            ),
+            "closed": dict(
+                agentSession=dict(session, issue=dict(issue, archivedAt=archived))
+            ),
+        }
+        for name, changes in variants.items():
+            with self.subTest(name):
+                self.assertIsNone(await read(dict(item, **changes)))

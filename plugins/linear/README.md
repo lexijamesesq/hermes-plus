@@ -5,7 +5,7 @@ and result. Use a disposable profile and simulated provider during development.
 
 ## Try it in isolation
 
-The development target is Hermes Agent v1.0.2 on Linux with Python 3.14,
+The development target is Hermes Agent v1.0.6 on Linux with Python 3.14,
 and aiohttp 3.14.5. There is no qualified live release. From the
 repository root, run `make installed` with a Linux Docker engine. The driver
 copies the working plugin into temporary profiles, uses loopback HTTP and
@@ -13,7 +13,65 @@ substitutes a model response. It needs no credentials or external network
 after the image download. Run `make consumer` for the committed archive.
 See the [design and recovery notes](DESIGN.md).
 
-## Agent-led work
+## Signed callback pilot
+
+Use a fresh profile for this supervised, read-only experiment. Run
+`make released` to exercise both independent work and operator guidance
+with a scripted model and simulated Linear. Run `make consumer-released`
+to exercise the interactive case against the committed archive.
+
+Start with the platform and toolsets below. Under the Linear plugin settings,
+supply the workspace, app user, operator and origins. Add these settings.
+
+```yaml
+team: team-uuid
+callback_port: 8472
+callback_host: 127.0.0.1
+verification_tools: [read_ticket]
+```
+
+Set `LINEARSESSIONS_ALLOWED_USERS` to the operator UUID, a comma and the
+app user UUID, in that order without spaces. The app is the sender for the
+agent's first private turn. Only the named human can steer. Configure
+`LINEAR_SESSION_WEBHOOK_SECRET` in the gateway secret store and supply
+the app credential described below. Route the Linear app's signed
+AgentSessionEvent requests to `POST /webhooks/linear-session` on the
+adapter port through a private upstream behind HTTPS. Do not configure
+the generic webhook route for this path. Keep delegation off.
+
+Grant the originating job or chat the `linear-work` toolset. The start
+tool nominates an issue. Finish the originating turn successfully before
+the gateway opens the session. Let the private conversation handle all
+issue work. Give it only reviewed synchronous reads and the issue tools.
+Use the actual registered read names in `verification_tools` and separately
+enable the corresponding toolsets in Hermes. Check the resolved list.
+
+The signed notification identifies the released activity. The adapter
+checks that record with Linear and uses the author's current text.
+It stores issue metadata, plan, finding and receipt IDs in Hermes plugin
+state. Replies that arrive during work wait in receipt order. The adapter
+checks each delayed reply again before starting its turn. Stop discards
+outstanding replies. Ordinary channel sends are refused and can produce
+local delivery warnings.
+
+A reply sent during downtime requires a signed redelivery from Linear.
+The normal timestamp window is one minute. A signed retry can instead
+fall between the most recent question and reconnect, for up to eight
+hours. This covers multiple released replies during the same outage.
+Stop closes that interval so an old Resume cannot reopen the session. The same identity checks and activity deduplication
+apply. An expired or undelivered webhook cannot be recovered by reading
+the conversation because queued messages can already be visible there.
+
+This is a supervised candidate. Real retry timestamps, live cancellation,
+unconfirmed writes and crash recovery during work still need qualification.
+Stop blocks further issue steps and requests interruption. Verify outstanding
+reads at the source. Send `Resume` alone to continue. For a failed pickup or
+missing answer, pause intake and reconcile the issue with the source before
+another attempt. Disable the route and plugin together. Preserve the profile
+and restore the previous pin and configuration only after reconciliation.
+The earlier polling pilot cannot consume callback receipts.
+
+## Earlier polling pilot
 
 The installed tests use these settings with synthetic identities. The host
 also needs the `linear-work` toolset on the originating platform and credentials

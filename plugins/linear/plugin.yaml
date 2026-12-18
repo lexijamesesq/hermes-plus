@@ -4,10 +4,16 @@ kind: platform
 version: "0.1.0"
 description: Publish agent-led issue work from an authorized Hermes turn.
 optional_env:
+  - name: LINEAR_SESSION_WEBHOOK_SECRET
+    description: Linear webhook signing secret
+    password: true
   - name: LINEAR_AGENT_TOKEN
     description: Short-lived Linear agent access token
     password: true
 config_schema:
+  callback_port: {type: integer}
+  callback_host: {type: string}
+  team: {type: string}
   workspace: {type: string, required: true}
   app: {type: string, required: true}
   operator: {type: string, required: true}
