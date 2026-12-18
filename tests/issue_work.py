@@ -900,11 +900,11 @@ async def exercise(
 
         queued: asyncio.Queue[Any] = asyncio.Queue()
         restoring = case == "issue-question"
-        changes: list[str] = []
+        queue_changes: list[str] = []
 
         def attempt_change() -> None:
             def write(args: dict[str, Any]) -> str:
-                changes.append("changed")
+                queue_changes.append("changed")
                 return '{"success":true}'
 
             run_tool_execution_middleware(
@@ -1057,7 +1057,7 @@ async def exercise(
             body, response = await asyncio.wait_for(events.get(), 15)
             assert response.get("accepted"), response
             assert seen == ["answer", "clarify", "late"]
-            assert changes == ["changed"], "A correction repeated the action"
+            assert queue_changes == ["changed"], "A correction repeated the action"
             assert "Overdue jobs in west: 0" in body and start["finding"] in body
             assert writes()[-1]["content"]["body"].endswith("0 of 2")
             assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
