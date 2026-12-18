@@ -270,7 +270,7 @@ def reserve(
     if saved.get("finalizing"):
         recovery["recovery"] = (
             "The work has ended. Use only read-only checks. Do not repeat actions. "
-            "Use linear_session_complete to correct the result or explain the limitation."
+            "Use linear_session_complete with the original checklist unchanged. Correct the result or explain the limitation."
         )
     elif "interrupted" in saved:
         recovery["interrupted"] = list(saved.get("interrupted", {}).values())

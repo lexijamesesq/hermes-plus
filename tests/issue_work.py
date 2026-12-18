@@ -901,6 +901,7 @@ async def exercise(
         queued: asyncio.Queue[Any] = asyncio.Queue()
         restoring = case == "issue-question"
         queue_changes: list[str] = []
+        refused_plan: dict[str, Any] = {}
 
         def attempt_change() -> None:
             def write(args: dict[str, Any]) -> str:
@@ -953,6 +954,23 @@ async def exercise(
                 evidence = f"Overdue jobs in {region}: {count}"
                 if context["instruction"] == "Include sample size":
                     evidence += f" of {len(jobs)}"
+                    if case == "issue-question":
+                        refused_plan.update(
+                            await call(
+                                "complete",
+                                dict(
+                                    issue="issue",
+                                    revision=context["revision"],
+                                    plan=context["plan"]
+                                    + [dict(content="New job", status="completed")],
+                                    result="New work",
+                                    evidence="No evidence",
+                                ),
+                                sid="linear",
+                                actor="operator",
+                                message=event.message_id,
+                            )
+                        )
                 response = await call(
                     "complete",
                     dict(
@@ -1061,6 +1079,9 @@ async def exercise(
             assert "Overdue jobs in west: 0" in body and start["finding"] in body
             assert writes()[-1]["content"]["body"].endswith("0 of 2")
             if case == "issue-question":
+                assert not refused_plan["accepted"]
+                assert "original checklist" in refused_plan["error"]
+                assert "progress update" not in refused_plan["error"]
                 # The model tries a new plan and leaves without a revised result.
                 prompts.insert(0, prompt("silent"))
                 _, refused = await asyncio.wait_for(events.get(), 12)
@@ -1069,6 +1090,21 @@ async def exercise(
                     while writes()[-1]["content"]["type"] != "elicitation":
                         await asyncio.sleep(0.05)
                 assert "no revised result" in writes()[-1]["content"]["body"]
+            else:
+                # After a clean check even a reconnect must leave the issue retired.
+                (state,) = [
+                    f for f in home.rglob("state.json") if "issue:" in f.read_text()
+                ]
+                async with asyncio.timeout(12):
+                    while "Include sample size" in state.read_text():
+                        await asyncio.sleep(0.05)
+                assert start["finding"] not in state.read_text()
+                await adapter.disconnect()
+                before = len(records)
+                prompts.insert(0, prompt("after-retirement"))
+                assert await adapter.connect()
+                await asyncio.sleep(1)
+                assert len(records) == before and events.empty()
             assert not (await adapter.send("chat", "PRIVATE_MODEL_TEXT")).success
             assert "PRIVATE_MODEL_TEXT" not in json.dumps(records)
         finally:
