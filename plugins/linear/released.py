@@ -6,7 +6,6 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientSession, web
@@ -14,7 +13,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import get_scoped_secret
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
-from gateway.session_context import get_session_env
+from gateway.session_context import get_session_env, bound_session_env
 
 from . import PLATFORM
 from .client import Linear, Prompt, ProtocolError
@@ -25,7 +24,6 @@ if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
 
 log = logging.getLogger(__name__)
-current: ContextVar[MessageEvent | None] = ContextVar("linear_event", default=None)
 PRIVATE = "Use the issue tools for public updates. Do not forward private output."
 
 
@@ -290,9 +288,8 @@ class Callback(BasePlatformAdapter):
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         sid = event.source.chat_id
-        current.set(event if self.active.get(sid) is event else None)
         worker = asyncio.current_task()
-        if worker and current.get():
+        if worker and self.active.get(sid) is event:
             self.processing[sid] = worker
 
             def finished(task: asyncio.Task[Any]) -> None:
@@ -300,6 +297,27 @@ class Callback(BasePlatformAdapter):
                     self.processing.pop(sid)
 
             worker.add_done_callback(finished)
+
+    async def retire(self, event: MessageEvent) -> None:
+        # A model may finish in private prose. Never relay it or leave the
+        # session running after Hermes has retired the only owner.
+        sid = event.source.chat_id
+        if self.active.get(sid) is not event:
+            return
+        issue = next(
+            key for key, row in self.issues.items() if row.get("session") == sid
+        )
+        async with self.lock(issue):
+            if self.active.get(sid) is not event:
+                return
+            self.active.pop(sid)
+            self.save(issue, dict(self.issues[issue], phase="incomplete", pending=None))
+            await self.api.publish(
+                await self.credentials.token(),
+                sid,
+                "error",
+                "The turn ended without a public result. Send a follow-up here to continue.",
+            )
 
     async def send(
         self,
@@ -372,7 +390,17 @@ def register_callback(ctx: "PluginContext") -> None:
         adapter = Callback(config, ctx, credentials)
         return adapter
 
+    # Adapter processing can finish when the gateway defers an event on
+    # startup. Only a real model turn can retire its release.
+    turns: dict[str, MessageEvent] = {}
+
+    def begin(turn_id: str, **_: Any) -> None:
+        event = authorized_event()
+        if event and turn_id:
+            turns[turn_id] = event
+
     def finish(
+        turn_id: str,
         session_id: str,
         task_id: str,
         completed: bool,
@@ -380,6 +408,9 @@ def register_callback(ctx: "PluginContext") -> None:
         interrupted: bool,
         **_: Any,
     ) -> None:
+        event = turns.pop(turn_id, None)
+        if event and adapter and adapter.runner:
+            adapter.loop.call_soon_threadsafe(ctx.spawn_task, adapter.retire(event))
         change = nominations.pop((session_id, task_id), None)
         if (
             adapter
@@ -391,6 +422,7 @@ def register_callback(ctx: "PluginContext") -> None:
         ):
             adapter.loop.call_soon_threadsafe(ctx.spawn_task, adapter.pickup(change))
 
+    ctx.register_hook("pre_llm_call", begin)
     ctx.register_hook("on_session_end", finish)
     ctx.register_platform(
         name=PLATFORM,
@@ -403,16 +435,25 @@ def register_callback(ctx: "PluginContext") -> None:
         validate_target_ref_fn=lambda _: PRIVATE,
     )
 
+    def authorized_event() -> MessageEvent | None:
+        # Hermes can restore an admitted message in another task. Resolve
+        # authority from the current bound turn, never process defaults.
+        if not adapter or bound_session_env("HERMES_SESSION_PLATFORM") != PLATFORM:
+            return None
+        event = adapter.active.get(bound_session_env("HERMES_SESSION_CHAT_ID"))
+        if (
+            event
+            and event.message_id == bound_session_env("HERMES_SESSION_MESSAGE_ID")
+            and event.source.user_id == bound_session_env("HERMES_SESSION_ACTOR_ID")
+        ):
+            return event
+        return None
+
     def execute(
         tool_name: str, args: dict[str, Any], next_call: Callable[[], Any], **_: Any
     ) -> Any:
         if get_session_env("HERMES_SESSION_PLATFORM") == PLATFORM:
-            event = current.get()
-            if (
-                not event
-                or not adapter
-                or adapter.active.get(event.source.chat_id) is not event
-            ):
+            if not authorized_event():
                 return reject("No active issue")
             if tool_name not in (
                 "linear_session_ask",
@@ -440,7 +481,7 @@ def register_callback(ctx: "PluginContext") -> None:
                 ):
                     return reject("No dedicated gateway")
                 change = Change.parse(op, args)
-                event = current.get()
+                event = authorized_event()
                 if (
                     op == "start"
                     and get_session_env("HERMES_SESSION_PLATFORM") != PLATFORM

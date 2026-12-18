@@ -43,6 +43,7 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
         "stop": "stop",
         "note": "do more",
         "resume": "Resume",
+        "quiet": "PROSE_ONLY",
     }
 
     async def api(req: web.Request) -> web.Response:
@@ -115,7 +116,13 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             and msgs[-1]["role"] == "tool"
             and '"revision": 2' in str(msgs[-1]["content"])
         )
-        if b.get("tools") and (msgs[-1]["role"] == "user" or after_progress):
+        if (
+            b.get("tools")
+            and msgs[-1]["role"] == "user"
+            and "PROSE_ONLY" in str(msgs[-1]["content"])
+        ):
+            turns.append(str(msgs[-1]["content"]))
+        elif b.get("tools") and (msgs[-1]["role"] == "user" or after_progress):
             msg = str(msgs[-1]["content"])
             if not after_progress:
                 turns.append(msg)
@@ -307,6 +314,11 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             assert len(turns) == 3 and "COMPARE_WEST" in turns[-1]
             await send("b")
             await wait_for_body("Zero overdue\n\nSource: ticket")
+            await send("quiet")
+            await wait_for_body(
+                "The turn ended without a public result. Send a follow-up here to continue."
+            )
+            assert writes[-1]["content"]["type"] == "error"
             await send("hold")
             await asyncio.wait_for(reading.wait(), 8)
             await send("stop")
@@ -314,13 +326,13 @@ async def run(home: Path, archive: str | None, independent: bool) -> None:
             await send("note")
             await asyncio.sleep(1)
             assert (
-                len(turns) == 5
+                len(turns) == 6
                 and "Stale" not in str(writes)
                 and "remains stopped" in bodies()[-1]
             )
             await send("resume")
             await wait_for_body("Rechecked\n\nSource: ticket")
-        assert starts == ["ticket"] and len(turns) == 6 and not failures
+        assert starts == ["ticket"] and len(turns) == 7 and not failures
         assert "ONLY_OVERDUE" in turns[3] and "PRIVATE_" not in str(writes + turns)
         assert (
             plans[0]["summary"] == "Check jobs"
