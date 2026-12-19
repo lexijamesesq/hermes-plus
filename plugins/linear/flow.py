@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 Json = dict[str, Any]
 INSTRUCTIONS = (
     "Use available issue tools to read the actual issue and relevant discussion. "
+    "Name the work and share your own checklist with issue_update on delegation. "
     "Keep raw tools and private context local. Use issue_update to replace the current plan "
     "when it changes. Ask with clarify only when blocked. After verifying the result at "
     "its source, return only a JSON object with public outcome and evidence strings and "
@@ -77,7 +78,9 @@ class Issue:
         self.api(self.path + "/stop", {})
         self.post("thought", "Stop requested.")
 
-    def direction(self, text: str, activity: str) -> Json | None:
+    def direction(
+        self, text: str, activity: str, read_only_answer: bool = False
+    ) -> Json | None:
         status = self.status()
         if self.stopped:
             if text.strip().lower() != "resume" or status["status"] != "cancelled":
@@ -87,6 +90,20 @@ class Issue:
                 )
                 return None
             self.stopped = False
+        if status["status"] == "unknown":
+            if not read_only_answer:
+                self.post(
+                    "error",
+                    "Hermes lost the running turn. Check the source for changes before resolving the interrupted run.",
+                )
+                return None
+            self.api(
+                self.path + "/resolve-unknown",
+                {
+                    "admission_id": status["admission_id"],
+                    "execution_generation": status["execution_generation"],
+                },
+            )
         for c in status["pending_controls"]:
             if c["kind"] == "clarify":
                 return self.api(

@@ -10,7 +10,7 @@ RUN := docker run --rm --init --network none --cap-drop ALL --security-opt no-ne
 
 SOURCE := --mount "type=bind,source=$(CURDIR)/plugins,target=/work/plugins,readonly"
 NATIVE := HERMES="$(HERMES)" sh tests/native/run.sh
-SCENARIOS := plan ask steer resume restart cron slack lifecycle
+SCENARIOS := plan ask offline steer resume restart cron slack lifecycle
 ARCHIVE := dist/linear.tar.gz
 
 .DEFAULT_GOAL := verify

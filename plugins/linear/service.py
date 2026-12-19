@@ -1,6 +1,7 @@
 """Translate session references and public activities. Hermes owns the run."""
 
 import asyncio
+from requests.exceptions import ConnectionError as ApiUnavailable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -97,10 +98,18 @@ class Service:
         for row in rows.values():
             if session and row["session"] == session and not row["stopped"]:
                 issue = self.restore(row)
-                issue.linear(UPDATE, {"id": issue.sid, "input": {"plan": args["plan"]}})
+                update = {"plan": args["plan"]}
+                if args.get("title"):
+                    update["title"] = args["title"]
+                issue.linear(UPDATE, {"id": issue.sid, "input": update})
                 issue.post("thought", args["summary"])
                 return {"success": True}
         return {"success": False}
+
+    def waiting_for_answer(self, row: Json) -> bool:
+        return bool(
+            row.get("asked") and self.ctx.get_config("read_only_recovery") is True
+        )
 
     async def event(self, payload: Json) -> bool:
         if not all(self.scope):
@@ -118,7 +127,7 @@ class Service:
                 self.pickup,
                 event["issue"],
                 event["text"],
-                event["issue"],
+                event["text"],
                 ["Review the issue", "Complete and verify the work"],
                 {},
                 event["sid"],
@@ -129,7 +138,7 @@ class Service:
         if (
             not row
             or row["sid"] != event["sid"]
-            or row.get("last") == event["activity_id"]
+            or event["activity_id"] in row.get("handled", [])
         ):
             return True
         issue = self.restore(row)
@@ -137,9 +146,14 @@ class Service:
             await asyncio.to_thread(issue.stop)
         else:
             await asyncio.to_thread(
-                issue.direction, event["text"], event["activity_id"]
+                issue.direction,
+                event["text"],
+                event["activity_id"],
+                self.waiting_for_answer(row),
             )
-        row.update(stopped=issue.stopped, rid=issue.rid, last=event["activity_id"])
+        row.pop("asked", None)
+        row.setdefault("handled", []).append(event["activity_id"])
+        row.update(stopped=issue.stopped, rid=issue.rid)
         self.ctx.state.set("bindings", rows)
         return True
 
@@ -156,7 +170,16 @@ class Service:
                 if row["stopped"] or row.get("finished") == row["rid"]:
                     continue
                 issue = self.restore(row)
-                status = await asyncio.to_thread(issue.status)
+                try:
+                    status = await asyncio.to_thread(issue.status)
+                except ApiUnavailable:
+                    # The local Runs server can start after platform adapters.
+                    continue
+                if status["status"] in (
+                    "unknown",
+                    "cancelled",
+                ) and self.waiting_for_answer(row):
+                    continue
                 controls = status.get("pending_controls", [])
                 if (
                     controls

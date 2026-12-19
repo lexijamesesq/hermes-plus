@@ -27,10 +27,16 @@ Check both on any change of Hermes version.
 The delegated entry check correlates a human change in recent issue history
 with session creation within 30 seconds. That correlation needs live evidence.
 The local scenarios exercise one issue at a time. They do not establish
-concurrent delivery safety or recovery from a lost webhook. The latest
-activity ID alone cannot deduplicate an arbitrary replay. A failed local
+concurrent delivery safety or recovery from a lost webhook. The plugin keeps delivered
+activity IDs on the issue binding to skip sequential redelivery. A failed local
 status read or remote send can interrupt monitoring. Check the source before
 restarting work. Cancellation cannot undo an external effect.
+
+If a read-only run loses its pending question during a restart, the next
+released answer can settle the lost execution through Runs resolve-unknown.
+The follow-up uses the same session. Enable this only on a profile whose
+effective API tools cannot change external state. The option does not
+restrict tools. It is off by default.
 
 The offline specialist scenario uses two gateways on one test host. It
 demonstrates an evidence return, not isolation of the two operating system

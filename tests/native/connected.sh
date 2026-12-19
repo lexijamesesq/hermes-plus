@@ -48,6 +48,9 @@ platform_toolsets:
 terminal:
   backend: local
 EOF
+if [ "$1" = offline ]; then
+	sed -i 's/api_server: .*/api_server: [clarify, issue_status]/; /delegation: true/a\        read_only_recovery: true' "$HERMES_HOME/config.yaml"
+fi
 if [ "$1" = cron ]; then
 	specialist_key=$(python -c 'import secrets; print(secrets.token_hex(24))')
 	mkdir -p /tmp/specialist/.hermes
@@ -65,7 +68,7 @@ gateway=$!
 trap 'kill "$gateway" || true' EXIT
 python -u /probe/drive.py "$1" "$job_id" >run.log 2>&1 &
 tester=$!
-if [ "$1" = restart ]; then
+if [ "$1" = restart ] || [ "$1" = offline ]; then
 	while ! test -f restart; do
 		kill -0 "$tester" || {
 			tail -c 420 run.log
@@ -73,7 +76,11 @@ if [ "$1" = restart ]; then
 		}
 		sleep .25
 	done
-	kill -TERM "$gateway"
+	if [ "$1" = offline ]; then
+		kill -KILL "$gateway"
+	else
+		kill -TERM "$gateway"
+	fi
 	wait "$gateway" || true
 	hermes gateway run --no-supervise >second.log 2>&1 &
 	gateway=$!

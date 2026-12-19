@@ -153,6 +153,10 @@ def register_progress(ctx: PluginContext, service: Service) -> None:
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Name the work in Linear.",
+                    },
                     "summary": {"type": "string"},
                     "plan": {
                         "type": "array",

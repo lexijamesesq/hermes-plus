@@ -53,7 +53,10 @@ platform_toolsets:
 Keep the operator in `SLACK_ALLOWED_USERS` for DM pickup. Review the actual
 tool list, including automatically enabled plugin tools and the profile's
 `known_plugin_toolsets`. All Runs share the API server grants. Keep write
-access off during qualification. Enable delegation only for a separately
+access off during qualification. With verified read-only grants, set
+`read_only_recovery: true` under the plugin settings to let the next answer
+continue a question interrupted by a gateway crash. Disable this before
+adding any write grant. Enable delegation only for a separately
 authorized check. Restart the gateway and confirm the adapter is connected.
 
 ## Take up an issue

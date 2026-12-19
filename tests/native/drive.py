@@ -113,9 +113,17 @@ else:
         action="created",
     )
 wait(Path("started").exists)
-if mode == "ask":
+if mode in ("ask", "offline"):
     wait(lambda: sent("elicitation"))
-if mode in ("ask", "steer", "plan"):
+if mode == "offline":
+    Path("restart").touch()
+    wait(Path("restarted").exists)
+    check_ready()
+if mode == "steer":
+    callback("initial", "Write for directors.")
+    callback("correction", "Write for operators.")
+    callback("initial", "Write for directors.")
+if mode in ("ask", "plan", "offline"):
     callback("correction", "Write for operators.")
 if mode in ("resume", "restart"):
     callback("stop", "Stop", signal="stop")
@@ -130,6 +138,18 @@ if mode in ("resume", "restart"):
         check_ready()
     callback("resume", "Resume")
 Path("go").touch()
+if mode == "offline":
+    wait(lambda: sent("response") or sent("error"))
+    answers = [
+        v["input"]["content"]["body"]
+        for f, v in records()
+        if f == "agentActivityCreate" and v["input"]["content"]["type"] == "response"
+    ]
+    assert answers == [
+        "For operators: ownership unchanged\n\nSYN-107 title"
+    ] and not sent("error"), records()
+    print("PASS offline", answers)
+    sys.exit(0)
 wait(
     lambda: (
         any(
@@ -173,6 +193,12 @@ plans = [
     if field == "agentSessionUpdate"
 ]
 if mode == "plan":
+    assert any(
+        field == "agentSessionUpdate"
+        and values["id"] == sid
+        and values["input"].get("title") == "Publish operator release note"
+        for field, values in events[:published_at]
+    )
     assert len(plans) == 3 and all(len(plan) == 2 for plan in plans)
     assert plans[1] == [
         {"content": "Confirm ownership", "status": "completed"},

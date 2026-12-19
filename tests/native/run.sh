@@ -5,10 +5,10 @@ cd "$(dirname "$0")/../.."
 mode=${1:-}
 case "$mode" in
 slack) script=/probe/slack/run.sh ;;
-ask | plan | steer | restart | cron | resume) script=/probe/connected.sh ;;
+ask | offline | plan | steer | restart | cron | resume) script=/probe/connected.sh ;;
 lifecycle) script=/probe/lifecycle.sh ;;
 *)
-	echo 'Expected plan, ask, steer, resume, restart, cron, slack or lifecycle' >&2
+	echo 'Expected plan, ask, offline, steer, resume, restart, cron, slack or lifecycle' >&2
 	exit 2
 	;;
 esac

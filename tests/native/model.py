@@ -138,6 +138,26 @@ def action(messages: list[Message], tools: list[str]) -> Decision:
         ),
         None,
     )
+    if initial is not None and os.getenv("WALK_MODE") == "offline" and tools:
+        if {"write_file", "terminal", "patch"}.intersection(tools):
+            return "Unexpected write authority.", None
+        if not any("for operators" in content(m).lower() for m in messages):
+            (OUTPUT / "started").touch()
+            return None, (
+                "ask",
+                "clarify",
+                {"questions": [{"question": "Who needs the summary?"}]},
+            )
+        return json.dumps(
+            {
+                "outcome": "For operators: ownership unchanged",
+                "evidence": "SYN-107 title",
+                "plan": [
+                    {"content": step, "status": "completed"}
+                    for step in ("Review the issue", "Complete and verify the work")
+                ],
+            }
+        ), None
     if initial is None or not {"read_file", "write_file"}.issubset(tools):
         return "Synthetic issue fixture", None
     latest = {
@@ -190,6 +210,12 @@ def action(messages: list[Message], tools: list[str]) -> Decision:
         corrected
         or "for operators" in content(latest.get("call_probe_ask", {})).lower()
     )
+    if os.getenv("WALK_MODE") == "steer":
+        instructions = "\n".join(content(m) for m in messages if m["role"] == "user")
+        corrected = re.findall(r"Write for (\w+)\.", instructions) == [
+            "directors",
+            "operators",
+        ]
     if os.getenv("WALK_MODE") == "plan" and "call_probe_progress" not in latest:
         return None, (
             "progress",
@@ -197,6 +223,7 @@ def action(messages: list[Message], tools: list[str]) -> Decision:
             dict(
                 name="issue_update",
                 arguments=dict(
+                    title="Publish operator release note",
                     summary="Source confirms ownership. Writing the operator note.",
                     plan=[
                         dict(content="Confirm ownership", status="completed"),
