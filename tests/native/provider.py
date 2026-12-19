@@ -32,6 +32,9 @@ class Handler(BaseHTTPRequestHandler):
         if q.startswith("mutation"):
             field = q.split("{")[1].split("(")[0]
             data = {field: dict(success=True, agentSession=dict(id="opened"))}
+            if field == "agentSessionUpdate" and set(v["input"]) - {"summary", "plan"}:
+                self.send_error(400, "Unsupported AgentSessionUpdateInput field")
+                return
             with open("outbound", "a") as f:
                 print(json.dumps([field, v]), file=f)
         elif "session" in v:

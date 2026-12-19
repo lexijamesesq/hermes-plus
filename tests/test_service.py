@@ -10,7 +10,7 @@ from requests import Timeout
 from linear.service import Service
 from linear.entry import register_entry
 from linear.linear import LinearError
-from linear.flow import CREATE, POST
+from linear.flow import CREATE, POST, UPDATE
 
 
 class Relay(unittest.IsolatedAsyncioTestCase):
@@ -51,6 +51,35 @@ class Relay(unittest.IsolatedAsyncioTestCase):
             )
         result: dict[str, Any] = json.loads(value)
         return result
+
+    async def test_interrupted_plan_keeps_one_opening_activity(self) -> None:
+        notes: list[dict[str, Any]] = []
+        plans: list[dict[str, Any]] = []
+
+        def linear(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            if query == CREATE:
+                return {"agentSessionCreateOnIssue": {"agentSession": {"id": "sid"}}}
+            if query == POST:
+                notes.append({"content": variables["input"]["content"]})
+            elif query == UPDATE:
+                plans.append(variables["input"])
+                if len(plans) == 1:
+                    raise LinearError("interrupted update")
+            else:
+                self.assertEqual(variables["id"], "sid")
+                return {"agentSession": {"activities": {"nodes": notes}}}
+            return {}
+
+        self.linear.side_effect = linear
+        self.api.side_effect = [{"run_id": "run"}, {"session_id": "session"}]
+        self.assertFalse((await self.submit())["success"])
+        self.api.assert_not_called()
+        self.assertTrue((await self.submit())["success"])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(plans[-1]["summary"], "Check")
+        self.assertEqual(
+            sum(c.args[0] == CREATE for c in self.linear.call_args_list), 1
+        )
 
     async def test_failed_launch_reuses_the_linear_session_on_retry(self) -> None:
         self.api.side_effect = [Timeout(), {"run_id": "run"}, {"session_id": "session"}]

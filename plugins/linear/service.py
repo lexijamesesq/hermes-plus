@@ -116,6 +116,7 @@ class Service:
         issue = Issue(runs, client)
         with self.pickup_lock:
             row = self.ctx.state.get("bindings", {}).get(identifier)
+            retry = bool(row)
             if row:
                 if (
                     row.get("rid")
@@ -135,7 +136,7 @@ class Service:
                 self.save(identifier, row)
             issue.sid = row["sid"]
             if not row.get("announced"):
-                issue.announce(row["finding"], row["title"], row["plan"])
+                issue.announce(row["finding"], row["title"], row["plan"], retry=retry)
                 row["announced"] = True
                 self.save(identifier, row)
             issue.start(identifier, row["finding"])
@@ -170,7 +171,7 @@ class Service:
                 issue = self.restore(row)
                 update = {"plan": args["plan"]}
                 if args.get("title"):
-                    update["title"] = args["title"]
+                    update["summary"] = args["title"]
                 issue.linear(UPDATE, {"id": issue.sid, "input": update})
                 issue.post("thought", args["summary"])
                 return {"success": True}
