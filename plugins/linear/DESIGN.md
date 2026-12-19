@@ -1,35 +1,51 @@
-# Linear session design
+# How an issue moves through Hermes
 
-Each issue has one record in Hermes plugin state. A local file lock serializes
-changes to that record. Preserve the profile and lock files across restarts.
-The record contains issue history and may include private instructions.
-Do not copy it to another deployment or commit it.
+| Responsibility | Native owner | What the plugin adds |
+| --- | --- | --- |
+| Discovery | Hermes cron or Slack and the agent's issue tools | Check the calling job or DM and accept a public finding, title and checklist through `issue_pickup`. |
+| Delegation | Linear creates the session | Check the delegate and human actor against the issue history. Reuse that session. |
+| Work | Hermes Runs in the local gateway | Associate the Linear session with a Hermes conversation and run. Supply the issue and finding as input. |
+| Questions and corrections | Linear releases a prompted webhook. Runs provides clarify and steer. | Verify the signature and fetch that activity as the app. Route an authorized answer to the pending control or steer the active run. |
+| Interruption | Linear Stop signal and Runs stop | Record the hold. Accept a standalone Resume after cancellation and use the same conversation. |
+| Visibility | Linear activities and session plan | Translate public updates, replace the checklist and publish the model's reported evidence. |
+| Specialist | Hermes peer and a separately configured agent | No plugin transport. The requesting agent checks the result and owns the public response. |
+| Return | Hermes Slack sender | Use the original DM thread after checking the configured recipient again. |
 
-Before a write the plugin records the intended change. If a response is
-lost, it checks the plan or activity against Linear. Uncertain session
-creation stays blocked because a second create could duplicate the session.
-Before starting a tool that could change another system, the plugin records
-the tool, time and plan step. Check the actual system for the outcome.
+The plugin stores bindings in Hermes plugin state. The gateway task reads local
+run status once a second for active work. It makes no periodic Linear query.
+Hermes owns run IDs, request idempotency and conversation history. Only a
+signed event releases input. A visible queued message may still be pending.
 
-## Linear sessions
+## Compatibility and limits
 
-The client uses a caller-owned HTTP session. Supply a current Linear agent
-access token for each operation. Use a trusted issue ID when opening a session.
-Check the app identity and the intended issue before publishing. Use only
-explicit public summaries and questions. A text field cannot distinguish
-private material from public material.
+The Hermes validator flags two private imports in the tested 1.0.7 image.
+The session context supplies the bound Slack actor, workspace and thread.
+The outbound helper sends to that thread after the originating turn ends.
+Replace these imports when the public plugin API exposes both operations.
+Check both on any change of Hermes version.
 
-Read an existing conversation with the workspace ID, app user ID, session
-ID, issue UUID and authorized human ID from a trusted binding. The client
-checks each page against those IDs, ignores other senders and returns
-prompts in chronological order from the latest authorized Stop onward.
-Handle Stop before dispatching newer work. A read does not cancel a running
-operation. Deduplicate activities across reads using the issue record.
+The delegated entry check correlates a human change in recent issue history
+with session creation within 30 seconds. That correlation needs live evidence.
+The local scenarios exercise one issue at a time. They do not establish
+concurrent delivery safety or recovery from a lost webhook. The plugin keeps delivered
+activity IDs on the issue binding to skip sequential redelivery. The plugin saves the
+session ID before launching the run. A matching pickup retry uses that
+session and the same Runs idempotency key. If the session creation response
+itself is lost, inspect Linear before trying again.
 
-The [Linear session activities schema](https://github.com/linear/linear/blob/b797096f0d5a3a53c88e6203da9b657542e9d776/packages/sdk/src/schema.graphql#L631-L638)
-specifies newest first when using `first`. The client requests creation order
-and checks timestamps within and across pages before trusting a cutoff.
+A failed status read no longer ends monitoring for other issues. The relay
+supplies Linear with an activity ID for a question or result and checks
+that ID after an unconfirmed write. A Slack failure is logged separately
+after recording the Linear result. Check the thread before resending. Cancellation cannot undo an external effect.
 
-The listener reads up to 20 pages of 25 prompts. If the history exceeds
-that limit, it refuses to act on a partial conversation. The client never
-retries mutations automatically.
+If a read-only run loses its pending question during a restart, the next
+released answer can settle the lost execution through Runs resolve-unknown.
+The follow-up uses the same session. Enable this only on a profile whose
+effective API tools cannot change external state. The option does not
+restrict tools. It is off by default.
+
+The offline specialist scenario uses two gateways on one test host. It
+demonstrates an evidence return, not isolation of the two operating system
+identities. The isolated file tools in the fixture carry broader permissions
+than a read-only deployment should receive. A valid final message checks the
+shape of the evidence. Verify the underlying work separately.

@@ -29,10 +29,10 @@ make consumer-smoke
 ```
 
 This builds `dist/linear.tar.gz` from **committed HEAD**, extracts it into a
-fresh profile and uses the Hermes tools to start, update and complete an
+fresh profile and uses a signed delegation to start, update and complete an
 issue against a simulated Linear server. Only the archive and test driver
 are mounted. Run `make consumer` for the full archive suite, including
-gateway restarts during work.
+a gateway restart while stopped.
 
 Use `make verify` to test changes in your working tree. See the
 [contributor guide](CONTRIBUTING.md), [architecture](ARCHITECTURE.md),

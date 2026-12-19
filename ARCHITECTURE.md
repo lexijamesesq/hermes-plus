@@ -49,37 +49,5 @@ a human approval step. The deployment supplies identity grants and disclosure
 policy. The plugin checks identity and shape. Only the source system can
 confirm that the reported work happened.
 
-The signed callback pilot transfers ownership at successful turn completion.
-Hermes owns the scheduled job, private session, history and interruption.
-Linear owns release order. A readable prompt may still be queued. Only the
-named activity from a signed event can enter a turn. Hermes's generic
-webhook route can suppress an identical retry after failed destination
-storage. Use the documented platform callback pattern until the shared
-route can establish both origin and successful delivery before deduplication.
-The pilot uses the existing provider and public issue tools. The previous
-path stays available for rollback during qualification. Retire it when the
-callback passes live acceptance and outstanding sessions are reconciled.
-
-In the earlier polling pilot the originating turn can publish until the agent asks or the designated
-operator intervenes. The plugin verifies the Linear session and sender,
-reserves the message and supplies issue context to a private Hermes turn.
-The turn gets authority only for that issue. The origin cannot race it
-to publish a stale result. Reconcile uncertain delivery with the original
-system before another attempt. See the [receipt contract](plugins/linear/DESIGN.md).
-
-Slack remains a separate Hermes platform. The optional direct message
-route records the bound human, workspace, channel and thread. A signed
-reply continues the private issue conversation once. A confirmed result
-can return through the connected Slack handler without another model
-turn. Both the origin grant and the explicit Slack user allowlist must
-still match. A conversation link grants no authority.
-
-## Open compatibility questions
-
-The pilot exercises session context and cancellation against a pinned image.
-Confirm the support contract for `bound_session_env` and
-`cancel_session_processing` before claiming compatibility. Verify how Hermes
-interprets successful sends when a private reply is suppressed. Exercise
-real process loss, token renewal, cancellation races and recovery before
-trusting a live deployment. A passing simulated conversation cannot settle
-these questions.
+The [Linear design](plugins/linear/DESIGN.md) records the division of
+responsibility, compatibility risks and limits of the current evidence.

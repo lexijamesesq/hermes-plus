@@ -1,37 +1,6 @@
 name: linear
-label: Linear sessions
-kind: platform
-version: "0.1.0"
-description: Publish agent-led issue work from an authorized Hermes turn.
-optional_env:
-  - name: LINEAR_SESSION_WEBHOOK_SECRET
-    description: Linear webhook signing secret
-    password: true
-  - name: LINEAR_AGENT_TOKEN
-    description: Short-lived Linear agent access token
-    password: true
-config_schema:
-  callback_port: {type: integer}
-  callback_host: {type: string}
-  team: {type: string}
-  workspace: {type: string, required: true}
-  app: {type: string, required: true}
-  operator: {type: string, required: true}
-  origins: {type: dict, required: true}
-  delegation: {type: boolean}
-  slack_dm: {type: dict}
-  verification_tools: {type: list}
-  webhook_wake: {type: boolean}
-  credential_provider: {type: string}
+version: 0.1.0
+description: Connect one Linear issue to one native Hermes Runs conversation.
 provides_tools:
-  - linear_session_start
-  - linear_session_ask
-  - linear_session_update
-  - linear_session_complete
-provides_middleware:
-  - tool_execution
-provides_hooks:
-  - pre_llm_call
-  - post_llm_call
-  - on_session_end
-  - agent_loop_stopped
+  - issue_pickup
+  - issue_update
