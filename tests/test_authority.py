@@ -1,11 +1,14 @@
 """Verify that Linear authority comes from the retrieved session and activity."""
 
 import io
+from email.message import Message
 import json
 import unittest
 from typing import Any
-from unittest.mock import patch
-from urllib.error import URLError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
+
+from linear.service import Service
 
 from linear.linear import Linear, LinearError, Rejected
 
@@ -130,3 +133,38 @@ class Authority(unittest.TestCase):
         ):
             self.client.event(self.payload, "workspace", "app", "team", "operator")
         self.assertNotIsInstance(failure.exception, Rejected)
+
+
+class Credentials(unittest.TestCase):
+    def test_rejection_informs_next_lookup_without_replaying_write(self) -> None:
+        for status in (401, 403):
+            with self.subTest(status=status):
+                ctx = Mock()
+                ctx.get_config.side_effect = {"credential_provider": "app"}.get
+                service = Service(ctx)
+                entry = Mock()
+
+                def token(rejected: str | None = None) -> str:
+                    return "new" if rejected == "old" else "old"
+
+                entry.load.return_value = token
+                failure = HTTPError(
+                    "https://api.linear.app", status, "", Message(), None
+                )
+                response = io.BytesIO(b'{"data":{"ok":true}}')
+                with (
+                    patch("linear.service.entry_points", return_value=(entry,)),
+                    patch(
+                        "urllib.request.OpenerDirector.open",
+                        side_effect=[failure, response],
+                    ) as send,
+                ):
+                    with self.assertRaises(LinearError):
+                        service.client()("mutation { publish }", {})
+                    self.assertEqual(send.call_count, 1)
+                    service.client()("query { viewer }", {})
+                    expected = "new" if status == 401 else "old"
+                    self.assertEqual(
+                        send.call_args.args[0].get_header("Authorization"),
+                        f"Bearer {expected}",
+                    )

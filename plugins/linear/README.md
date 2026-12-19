@@ -18,6 +18,9 @@ Use a Linear OAuth app with agent sessions enabled. Supply its app token as
 `LINEAR_SESSION_WEBHOOK_SECRET` through the profile secret manager. For
 renewable credentials, set `credential_provider` to a Python entry point in
 `hermes_plus.linear_credentials` that returns an app token on demand.
+Providers can accept an optional `rejected` keyword. After HTTP 401, the
+next lookup passes the rejected token so the provider can replace it if
+still current. The plugin never replays the failed request.
 Send Agent session events to the HTTPS route for
 `/webhooks/linear-session`. Forward only this path to loopback port 8651.
 Enable the authenticated Hermes API server at 127.0.0.1 port 8642 with

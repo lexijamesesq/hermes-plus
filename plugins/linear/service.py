@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from inspect import signature
 from uuid import uuid4
 from threading import Lock
 from requests.exceptions import RequestException
@@ -27,6 +28,8 @@ def refused(error: str) -> Json:
 class Service:
     def __init__(self, ctx: "PluginContext") -> None:
         self.ctx = ctx
+        self._provider = ctx.get_config("credential_provider")
+        self._rejected: str | None = None
         self.pickup_lock = Lock()
         self.scope = tuple(
             ctx.get_config(k) for k in ("workspace", "app", "team", "operator")
@@ -34,17 +37,24 @@ class Service:
         self.task: asyncio.Task[None] | None = None
 
     def token(self) -> str:
-        name = self.ctx.get_config("credential_provider")
+        name = self._provider
         if not name:
             return str(get_scoped_secret("LINEAR_AGENT_TOKEN") or "")
         (provider,) = entry_points(group="hermes_plus.linear_credentials", name=name)
-        return str(provider.load()())
+        get_token = provider.load()
+        rejected, self._rejected = self._rejected, None
+        if rejected and "rejected" in signature(get_token).parameters:
+            return str(get_token(rejected=rejected))
+        return str(get_token())
+
+    def _unauthorized(self, token: str) -> None:
+        self._rejected = token
 
     def client(self) -> Linear:
-
         return Linear(
             self.token,
             self.ctx.get_config("linear_endpoint", "https://api.linear.app/graphql"),
+            self._unauthorized if self._provider else None,
         )
 
     def slack_allowed(self, origin: Json) -> bool:
