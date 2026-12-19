@@ -8,6 +8,7 @@ from typing import Any
 
 from requests import Timeout
 from linear.service import Service
+from linear.entry import register_entry
 from linear.linear import LinearError
 from linear.flow import CREATE, POST
 
@@ -37,9 +38,19 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.origin = {"platform": "cron", "job_id": "job"}
 
     async def submit(self) -> dict[str, Any]:
-        return await self.service.submit(
-            "TEST-1", "Found", "Check", ["Verify"], self.origin
+        register_entry(self.ctx, self.service.submit)
+        tool = self.ctx.register_tool.call_args.kwargs["handler"]
+        self.ctx.current_cron_execution.return_value = Mock(
+            job_id="job", execution_id=str(self.api.call_count)
         )
+        with patch(
+            "linear.entry.bound_session_env", return_value=f"cron-{self.api.call_count}"
+        ):
+            value = await tool(
+                dict(issue_id="TEST-1", finding="Found", title="Check", plan=["Verify"])
+            )
+        result: dict[str, Any] = json.loads(value)
+        return result
 
     async def test_failed_launch_reuses_the_linear_session_on_retry(self) -> None:
         self.api.side_effect = [Timeout(), {"run_id": "run"}, {"session_id": "session"}]

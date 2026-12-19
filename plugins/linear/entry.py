@@ -24,15 +24,7 @@ def _origin(ctx: PluginContext) -> dict[str, str] | None:
         session_id = bound_session_env("HERMES_SESSION_ID")
         if not session_id:
             return None
-        return {
-            "platform": "cron",
-            "chat_id": "",
-            "thread_id": "",
-            "session_id": session_id,
-            "user_id": "",
-            "job_id": execution.job_id,
-            "execution_id": execution.execution_id,
-        }
+        return {"platform": "cron", "job_id": execution.job_id}
 
     platform = bound_session_env("HERMES_SESSION_PLATFORM")
     chat_id = bound_session_env("HERMES_SESSION_CHAT_ID")
