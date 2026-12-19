@@ -25,7 +25,7 @@ POST = "mutation($input:AgentActivityCreateInput!){agentActivityCreate(input:$in
 OPENING = """
 query Opening($id: String!) {
   agentSession(id: $id) {
-    activities(first: 10) { nodes { content { ... on AgentActivityThoughtContent { body } } } }
+    activities(first: 1, filter: {type: {eq: "thought"}}) { nodes { id } }
   }
 }
 """
@@ -54,8 +54,8 @@ class Issue:
             session = self.linear(OPENING, {"id": self.sid}).get("agentSession")
             if not session:
                 raise LinearError("Linear did not return the existing session.")
-            notes = session["activities"]["nodes"]
-            posted = any(note["content"].get("body") == finding for note in notes)
+            # Before launch the opening note is the only thought we can have sent.
+            posted = bool(session["activities"]["nodes"])
         if not posted:
             self.post("thought", finding)
         plan = [dict(content=s, status="pending") for s in steps]

@@ -67,7 +67,11 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                     raise LinearError("interrupted update")
             else:
                 self.assertEqual(variables["id"], "sid")
-                return {"agentSession": {"activities": {"nodes": notes}}}
+                return {
+                    "agentSession": {
+                        "activities": {"nodes": [{"id": "opening"}] if notes else []}
+                    }
+                }
             return {}
 
         self.linear.side_effect = linear
