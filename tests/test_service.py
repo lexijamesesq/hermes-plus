@@ -186,3 +186,44 @@ class Relay(unittest.IsolatedAsyncioTestCase):
                 pass
         self.assertEqual(len(accepted), 1)
         self.assertEqual(self.state["bindings"]["TEST-1"]["asked"], "first")
+
+    async def test_only_the_original_slack_thread_can_retry(self) -> None:
+        self.ctx.current_cron_execution.return_value = None
+        register_entry(self.ctx, self.service.submit)
+        tool = self.ctx.register_tool.call_args.kwargs["handler"]
+        self.api.side_effect = [Timeout(), {"run_id": "run"}, {"session_id": "private"}]
+
+        async def message(thread: str, message: str) -> bool:
+            fields = dict(
+                PLATFORM="slack",
+                CHAT_ID="D123",
+                MESSAGE_ID=message,
+                THREAD_ID=thread,
+                ID="conversation",
+                ACTOR_ID="human",
+                SCOPE_ID="workspace",
+                CHAT_TYPE="dm",
+            )
+            with (
+                patch(
+                    "linear.entry.bound_session_env",
+                    side_effect=lambda key: fields[key.removeprefix("HERMES_SESSION_")],
+                ),
+                patch.object(self.service, "slack_allowed", return_value=True),
+            ):
+                result = await tool(
+                    dict(
+                        issue_id="TEST-1",
+                        finding="Found",
+                        title="Check",
+                        plan=["Verify"],
+                    )
+                )
+            return bool(json.loads(result)["success"])
+
+        self.assertFalse(await message("", "first"))
+        self.assertFalse(await message("other", "second"))
+        self.assertTrue(await message("first", "third"))
+        self.assertEqual(
+            sum(c.args[0] == CREATE for c in self.linear.call_args_list), 1
+        )

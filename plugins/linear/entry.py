@@ -45,9 +45,7 @@ def _origin(ctx: PluginContext) -> dict[str, str] | None:
         "workspace": workspace,
         "chat_id": chat_id,
         "thread_id": thread_id,
-        "session_id": session_id,
         "user_id": user_id,
-        "message_id": message_id,
     }
 
 
