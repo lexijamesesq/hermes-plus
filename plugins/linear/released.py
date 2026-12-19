@@ -193,6 +193,19 @@ class Callback(BasePlatformAdapter):
         await self.deliver(issue, "pickup")
 
     async def lookup(self, token: str, issue: str, sid: str, key: str) -> Prompt | None:
+        if key == "delegation":
+            if self.ctx.get_config("delegation") is not True:
+                return None
+            return await self.api.delegation(
+                token,
+                workspace=self.workspace,
+                app=self.app,
+                team=self.team,
+                operator=self.operator,
+                issue=issue,
+                session=sid,
+                admitted=self.issues.get(issue, {}).get("session") == sid,
+            )
         return await self.api.released(
             token,
             workspace=self.workspace,
@@ -218,6 +231,35 @@ class Callback(BasePlatformAdapter):
             "Further steps are blocked. I requested interruption of the current turn. A read already underway may finish. Send Resume by itself to continue.",
         )
 
+    async def delegated(self, issue: str, sid: str, stamp: int) -> web.Response:
+        if abs(int(time.time() * 1000) - stamp) > 60000:
+            raise web.HTTPForbidden()
+        try:
+            async with asyncio.timeout(4), self.lock(issue):
+                if issue in self.issues:
+                    return web.Response()
+                task = await self.lookup(
+                    await self.credentials.token(), issue, sid, "delegation"
+                )
+                if task:
+                    self.save(
+                        issue,
+                        dict(
+                            session=sid,
+                            revision=0,
+                            phase="admitted",
+                            plan=[],
+                            title=task.body,
+                            finding="",
+                            pending=["delegation"],
+                            seen=[],
+                        ),
+                    )
+                    self.ctx.spawn_task(self.deliver(issue, "delegation", task))
+        except (TimeoutError, ProtocolError):
+            raise web.HTTPServiceUnavailable() from None
+        return web.Response()
+
     async def receive(self, request: web.Request) -> web.Response:
         raw = await request.read()
         secret = get_scoped_secret("LINEAR_SESSION_WEBHOOK_SECRET")
@@ -229,35 +271,45 @@ class Callback(BasePlatformAdapter):
         try:
             data = json.loads(raw)
             stamp = int(data["webhookTimestamp"])
-            if data["type"] != "AgentSessionEvent" or data["action"] != "prompted":
+            if data["type"] != "AgentSessionEvent" or data["action"] not in (
+                "created",
+                "prompted",
+            ):
                 return web.Response()
             s = data["agentSession"]
-            a = data["agentActivity"]
-            issue = text(s["issueId"])
-            sid = text(s["id"])
-            key = text(a["id"])
             if (
                 data["organizationId"],
                 data["appUserId"],
                 s["organizationId"],
                 s["appUserId"],
-                a["agentSessionId"],
-                a["userId"],
-            ) != (
-                self.workspace,
-                self.app,
-                self.workspace,
-                self.app,
-                sid,
-                self.operator,
+            ) != (self.workspace, self.app, self.workspace, self.app):
+                return web.Response()
+            if data["action"] == "created":
+                if (
+                    not s.get("issueId")
+                    or s.get("creatorId") != self.operator
+                    or s.get("sourceCommentId") is not None
+                    or s.get("sourceMetadata") is not None
+                    or self.ctx.get_config("delegation") is not True
+                ):
+                    return web.Response()
+                return await self.delegated(text(s["issueId"]), text(s["id"]), stamp)
+            a = data["agentActivity"]
+            issue, sid, key = text(s["issueId"]), text(s["id"]), text(a["id"])
+            if (
+                a["agentSessionId"] != sid
+                or a["userId"] != self.operator
+                or key in ("pickup", "delegation")
             ):
                 return web.Response()
         except (ValueError, KeyError, TypeError, OverflowError):
             raise web.HTTPBadRequest() from None
-        if self.issues.get(issue, {}).get("session") != sid:
-            return web.Response()
+        # A signed Stop can arrive while the created event checks Linear.
+        # Observe the session only after that admission has finished.
         async with self.lock(issue):
-            row = self.issues[issue]
+            row = self.issues.get(issue, {})
+            if row.get("session") != sid:
+                return web.Response()
             age = int(time.time() * 1000) - stamp
             # Multiple releases can share an outage. Keep the signed retry
             # interval independent of turn progress. Stop closes it.
@@ -292,7 +344,14 @@ class Callback(BasePlatformAdapter):
                 )
                 self.save(issue, row)
                 return web.Response()
-            self.save(issue, dict(row, phase="working", pending=[*row["pending"], key]))
+            self.save(
+                issue,
+                dict(
+                    row,
+                    phase=row["phase"] if row["pending"] else "working",
+                    pending=[*row["pending"], key],
+                ),
+            )
             if not row["pending"]:
                 self.ctx.spawn_task(self.deliver(issue, key, prompt))
         return web.Response()
@@ -368,13 +427,30 @@ class Callback(BasePlatformAdapter):
                 if prompt.stop:
                     await self.stop(issue, row, token, key)
                     return
+                if key == "delegation" and row["phase"] != "admitted":
+                    self.save(issue, dict(row, phase="stopped", pending=[]))
+                    await self.api.publish(
+                        token,
+                        sid,
+                        "error",
+                        "The gateway restarted after admitting work. Check the issue and session for unfinished steps before sending Resume.",
+                    )
+                    return
                 instruction = prompt.body
                 try:
-                    await self.api.acknowledge(token, sid)
+                    if key == "delegation":
+                        instruction = "Read the delegated issue. Use linear_session_start to name this existing session, explain the finding and set a plan. Continue the work in this turn."
+                        await self.api.acknowledge(
+                            token, sid, "I received the delegated issue."
+                        )
+                    else:
+                        await self.api.acknowledge(token, sid)
                 except ProtocolError:
                     log.warning(
                         "Temporary receipt unconfirmed. Continuing the authorized turn."
                     )
+            if key == "delegation":
+                self.save(issue, dict(row, phase="working"))
             context = json.dumps(
                 dict(
                     issue=issue,
@@ -457,7 +533,9 @@ class Callback(BasePlatformAdapter):
                 return reject("Stale or unauthorized issue turn")
             token = await self.credentials.token()
             if change.steps:
-                await self.api.plan(token, sid, change.steps)
+                await self.api.plan(token, sid, change.steps, title=change.title)
+                if change.title:
+                    row = dict(row, title=change.title, finding=change.body)
             kind = (
                 "response"
                 if change.final
@@ -582,6 +660,7 @@ def register_callback(ctx: "PluginContext") -> None:
             if not authorized_event():
                 return reject("No active issue")
             if tool_name not in (
+                "linear_session_start",
                 "linear_session_ask",
                 "linear_session_update",
                 "linear_session_complete",
@@ -632,7 +711,7 @@ def register_callback(ctx: "PluginContext") -> None:
                             "instruction": "End the turn. Issue work begins after this turn succeeds.",
                         }
                     )
-                if not event or op == "start":
+                if not event:
                     return reject("Use the private issue turn")
                 future = asyncio.run_coroutine_threadsafe(
                     adapter.publish(change, event), adapter.loop
@@ -653,7 +732,7 @@ def register_callback(ctx: "PluginContext") -> None:
 
     add(
         "start",
-        "Nominate one issue. Leave issue work to its private conversation.",
+        "Nominate one issue and end the originating turn. Inside a new delegated session, publish the initial plan and keep working.",
         ["title", "finding"],
     )
     add("ask", "Ask a necessary question and end this turn.", ["revision", "question"])
