@@ -18,7 +18,7 @@ from gateway.session_context import get_session_env, bound_session_env
 from . import PLATFORM
 from .client import AccessDenied, Linear, Prompt, ProtocolError, SessionClosed
 from .credentials import Credentials
-from .work import Change, origin, register_tool, reject, text
+from .work import Change, granted, origin, register_tool, reject, text
 
 if TYPE_CHECKING:
     from hermes_cli.plugins_context import PluginContext
@@ -38,6 +38,7 @@ class Callback(BasePlatformAdapter):
         self.http: ClientSession
         self.api: Linear
         self.loop: asyncio.AbstractEventLoop
+        self.slack: Any = None
         self.active: dict[str, MessageEvent] = {}
         self.processing: dict[str, asyncio.Task[Any]] = {}
         self.issues: dict[str, dict[str, Any]] = {}
@@ -94,7 +95,70 @@ class Callback(BasePlatformAdapter):
     def lock(self, issue: str) -> asyncio.Lock:
         return self.locks.setdefault(issue, asyncio.Lock())
 
-    async def pickup(self, change: Change) -> None:
+    def slack_allowed(self, actor: str) -> bool:
+        users = get_scoped_secret("SLACK_ALLOWED_USERS", "")
+        return granted(self.ctx.get_config("origins"), "slack", actor) and actor in {
+            user.strip() for user in users.split(",")
+        }
+
+    def slack_origin(self) -> dict[str, str] | None:
+        if bound_session_env("HERMES_SESSION_PLATFORM") != "slack":
+            return None
+        actor = text(bound_session_env("HERMES_SESSION_ACTOR_ID"))
+        route = dict(
+            workspace=text(bound_session_env("HERMES_SESSION_SCOPE_ID")),
+            channel=text(bound_session_env("HERMES_SESSION_CHAT_ID")),
+        )
+        if (
+            bound_session_env("HERMES_SESSION_CHAT_TYPE") != "dm"
+            or not route["channel"].startswith("D")
+            or route != self.ctx.get_config("slack_dm")
+            or self.slack is None
+            or not self.slack_allowed(actor)
+        ):
+            raise ValueError("Private Slack route required")
+        return dict(
+            **route,
+            actor=actor,
+            thread=text(
+                bound_session_env("HERMES_SESSION_THREAD_ID")
+                or bound_session_env("HERMES_SESSION_MESSAGE_ID")
+            ),
+        )
+
+    async def return_result(self, row: dict[str, Any], body: str) -> None:
+        target = row["slack"]
+        if (
+            self.slack is None
+            or self.ctx.get_config("slack_dm")
+            != dict(workspace=target["workspace"], channel=target["channel"])
+            or not self.slack_allowed(target["actor"])
+        ):
+            log.warning("Slack return grant removed. Result remains in Linear.")
+            return
+        # Hermes can fall back to a different workspace for an unknown team.
+        # Use its connected Bolt client only after confirming the workspace.
+        client = self.slack
+        try:
+            if (await client.auth_test()).get("team_id") == target["workspace"]:
+                receipt = await client.chat_postMessage(
+                    channel=target["channel"],
+                    thread_ts=target["thread"],
+                    text=body,
+                    mrkdwn=False,
+                    unfurl_links=False,
+                    unfurl_media=False,
+                )
+                if receipt.get("ok"):
+                    return
+        except Exception:
+            # SDK errors can include the outgoing payload.
+            pass
+        log.warning(
+            "Slack return unconfirmed. Inspect the original thread and Linear result."
+        )
+
+    async def pickup(self, change: Change, slack: dict[str, str] | None) -> None:
         issue = change.issue
         try:
             async with self.lock(issue):
@@ -108,6 +172,7 @@ class Callback(BasePlatformAdapter):
                 self.save(issue, {"phase": "creating"})
                 sid = await self.api.start(token, issue)
                 row: dict[str, Any] = dict(
+                    slack=slack,
                     session=sid,
                     revision=1,
                     phase="opening",
@@ -256,7 +321,7 @@ class Callback(BasePlatformAdapter):
             message_id=key,
             text=body,
             allow_gateway_control=control,
-            channel_prompt="Continue the issue. Use the supplied revision. Ask only if blocked, then end this turn. Otherwise complete with evidence. "
+            channel_prompt="Continue the issue. Use the supplied revision. Keep a short checklist of current outcomes. Update steps in place and drop superseded steps. Keep routine reads and tool names out of the plan. Ask only if blocked, then end this turn. Otherwise complete with evidence. "
             + PRIVATE,
         )
 
@@ -416,17 +481,33 @@ class Callback(BasePlatformAdapter):
             else:
                 self.active.pop(sid, None)
                 self.advance(issue, row, phase)
+                # Each confirmed Linear result belongs to its own release.
+                # A later prompt can disappear before its turn.
+                if change.final and row.get("slack"):
+                    self.ctx.spawn_task(self.return_result(row, change.body))
             return json.dumps(dict(accepted=True, revision=revision))
 
 
 def register_callback(ctx: "PluginContext") -> None:
     credentials = Credentials(ctx.get_config("credential_provider"))
     adapter: Callback | None = None
-    nominations: dict[tuple[str, str], Change] = {}
+    nominations: dict[tuple[str, str], tuple[Change, dict[str, str] | None]] = {}
+
+    slack: Any = None
+
+    def connected(native: Any, _transport: BasePlatformAdapter) -> None:
+        nonlocal slack
+        slack = native.client
+        if adapter:
+            adapter.slack = native.client
+
+    if ctx.get_config("slack_dm"):
+        ctx.register_platform_handler("slack", connected)
 
     def make(config: PlatformConfig) -> Callback:
         nonlocal adapter
         adapter = Callback(config, ctx, credentials)
+        adapter.slack = slack
         return adapter
 
     # Adapter processing can finish when the gateway defers an event on
@@ -459,7 +540,7 @@ def register_callback(ctx: "PluginContext") -> None:
             and not failed
             and not interrupted
         ):
-            adapter.loop.call_soon_threadsafe(ctx.spawn_task, adapter.pickup(change))
+            adapter.loop.call_soon_threadsafe(ctx.spawn_task, adapter.pickup(*change))
 
     ctx.register_hook("pre_llm_call", begin)
     ctx.register_hook("on_session_end", finish)
@@ -538,7 +619,7 @@ def register_callback(ctx: "PluginContext") -> None:
                         )
                     if key in nominations or change.issue in adapter.issues:
                         return reject("Issue already nominated")
-                    nominations[key] = change
+                    nominations[key] = change, adapter.slack_origin()
                     return json.dumps(
                         {
                             "nominated": True,

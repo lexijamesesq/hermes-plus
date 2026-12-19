@@ -1,11 +1,11 @@
 """Real gateway, one unassigned issue. Only the provider and model are simulated."""
 
+import argparse
 import asyncio
 import hmac
 import json
 import os
 import shutil
-import sys
 import tarfile
 import tempfile
 import time
@@ -18,7 +18,10 @@ from aiohttp.test_utils import TestServer
 from gateway_restart import gateway
 
 
-async def run(home: Path, archive: str | None, independent: bool, resume: str) -> None:
+async def run(
+    home: Path, archive: str | None, independent: bool, resume: str, slack: str | None
+) -> None:
+    revoked = slack not in (None, "intact")
     os.environ["HERMES_HOME"] = str(home)
     from cron.jobs import create_job
 
@@ -35,6 +38,7 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
     plans: list[Any] = []
     starts: list[str] = []
     failures: list[str] = []
+    refused: list[str] = []
     receipt = asyncio.Event()
     resume_delivery = asyncio.Event()
     lookups: list[str] = []
@@ -146,9 +150,15 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
             if not after_progress:
                 turns.append(msg)
             args: dict[str, Any] = {"issue": "ticket"}
-            plan = [dict(content="Read source", status="inProgress")]
+            plan = [dict(content="Identify overdue jobs", status="inProgress")]
             if "ORIGIN_TEST" in msg:
                 op = "start"
+                if slack:
+                    args["issue"] = (
+                        "other"
+                        if "ORIGIN_TEST 1" in msg or "ORIGIN_TEST 2" in msg
+                        else "ticket"
+                    )
                 args.update(title="Check jobs", finding="FINDING_TEST", plan=plan)
             else:
                 if "running as a scheduled cron job" in str(b):
@@ -166,7 +176,9 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                     op = "complete"
                     args.update(
                         revision=2,
-                        plan=[dict(content="Read source", status="completed")],
+                        plan=[
+                            dict(content="Identify overdue jobs", status="completed")
+                        ],
                         result="Checked west",
                         evidence="Source: ticket",
                     )
@@ -174,7 +186,9 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                     op = "complete"
                     args.update(
                         revision=4 if "Resume" in msg or "LONG_READ" in msg else 3,
-                        plan=[dict(content="Read source", status="completed")],
+                        plan=[
+                            dict(content="Identify overdue jobs", status="completed")
+                        ],
                         result="Rechecked"
                         if "Resume" in msg
                         else "Stale"
@@ -201,6 +215,8 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                 ],
             )
         elif msgs[-1]["role"] == "tool":
+            if slack and '"accepted": false' in str(msgs[-1]["content"]):
+                refused.append(str(msgs[-1]["content"]))
             print("tool receipt", str(msgs[-1]["content"])[:170], flush=True)
         stream = b.get("stream")
         choice = {
@@ -284,7 +300,7 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
             team="team",
             origins={"cron": []},
         )
-        config = dict(
+        config: dict[str, Any] = dict(
             model=dict(
                 default="test-model",
                 provider="custom",
@@ -300,14 +316,24 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
         )
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
-        job = create_job(
-            prompt="ORIGIN_TEST",
-            schedule=(datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(),
-            repeat=1,
-            deliver="local",
-            enabled_toolsets=["linear-work"],
-        )
-        settings["origins"]["cron"].append(job["id"])
+        if slack:
+            (home / "slack-test").write_text("U123,U999")
+            settings.update(
+                origins={"slack": ["U123"]},
+                slack_dm=dict(workspace="T123", channel="D123"),
+            )
+            config["platform_toolsets"]["slack"] = ["linear-work"]
+        else:
+            job = create_job(
+                prompt="ORIGIN_TEST",
+                schedule=(
+                    datetime.now(timezone.utc) + timedelta(seconds=2)
+                ).isoformat(),
+                repeat=1,
+                deliver="local",
+                enabled_toolsets=["linear-work"],
+            )
+            settings["origins"]["cron"].append(job["id"])
         path.write_text(json.dumps(config))
         endpoint = str(server.make_url("/graphql"))
         async with gateway(home, endpoint):
@@ -329,8 +355,89 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
                 )
                 return
             await wait_for_body("Which comparison?")
-            assert len(turns) == 2 and "FINDING_TEST" in turns[1]
+            if slack:
+                assert starts == ["ticket"] and len(refused) == 2, (starts, refused)
+            else:
+                assert len(turns) == 2 and "FINDING_TEST" in turns[1]
             await asyncio.sleep(1)
+        if slack:
+            if slack == "native":
+                (home / "slack-test").write_text("U999")
+            elif slack in ("scalar", "plugin"):
+                settings["origins"]["slack"] = (
+                    "U1234" if slack == "scalar" else ["U999"]
+                )
+                path.write_text(json.dumps(config))
+            async with gateway(home, endpoint):
+                async with asyncio.timeout(25):
+                    if slack == "native":
+                        while not (home / "reconnected").exists():
+                            await asyncio.sleep(0.1)
+                    else:
+                        while len(refused) < 3:
+                            await asyncio.sleep(0.1)
+                        expected = (
+                            "Check the current turn"
+                            if slack in ("scalar", "plugin")
+                            else "already nominated"
+                        )
+                        assert expected in refused[-1]
+                    if slack == "workspace":
+                        (home / "workspace-changed").touch()
+                    resume_delivery.set()
+                    await send("a")
+                    await asyncio.wait_for(west.wait(), 5)
+                    await send("a")
+                    # A second release disappears before its turn. The
+                    # confirmed first result must still reach the DM.
+                    await send("removed")
+                    correct.set()
+                    await wait_for_body("Checked west\n\nSource: ticket")
+                    while lookups.count("removed") < 2:
+                        await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.5)
+                    sent = [
+                        json.loads(line)
+                        for line in (home / "sent").read_text().splitlines()
+                    ]
+                    results = [
+                        (m["channel"], m.get("thread_ts"), m["text"])
+                        for m in sent
+                        if "Checked west" in m["text"]
+                    ]
+                    assert results == (
+                        []
+                        if revoked
+                        else [
+                            (
+                                "D123",
+                                "1700000003.000001",
+                                "Checked west\n\nSource: ticket",
+                            )
+                        ]
+                    ), results
+                    assert not any(
+                        term in str(sent)
+                        for term in (
+                            "FINDING_TEST",
+                            "Which comparison?",
+                            "COMPARE_WEST",
+                        )
+                    )
+                    assert (
+                        len(turns) == (5 if slack == "native" else 6)
+                        and starts == ["ticket"]
+                        and len(writes) == 4
+                    ), (turns, writes)
+                    assert plans[-1]["plan"] == [
+                        {"content": "Identify overdue jobs", "status": "completed"}
+                    ]
+                    print(
+                        f"Slack return suppressed after {slack} change."
+                        if revoked
+                        else "Slack thread preserved across restart. One authorized reply and one result."
+                    )
+            return
         offline = int(time.time() * 1000)
         for key in ("a", "b", "stop"):
             try:
@@ -419,13 +526,24 @@ async def run(home: Path, archive: str | None, independent: bool, resume: str) -
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("archive", nargs="?")
+    parser.add_argument("--independent", action="store_true")
+    parser.add_argument("--plain", action="store_true")
+    parser.add_argument(
+        "--slack",
+        nargs="?",
+        const="intact",
+        choices=["intact", "scalar", "plugin", "native", "workspace"],
+    )
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        args = [arg for arg in sys.argv[1:] if arg not in ("--independent", "--plain")]
         asyncio.run(
             run(
                 Path(directory),
-                args[0] if args else None,
-                "--independent" in sys.argv,
-                "Resume" if "--plain" in sys.argv else "**Resume**",
+                args.archive,
+                args.independent,
+                "Resume" if args.plain else "**Resume**",
+                args.slack,
             )
         )

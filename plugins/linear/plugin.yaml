@@ -18,6 +18,7 @@ config_schema:
   app: {type: string, required: true}
   operator: {type: string, required: true}
   origins: {type: dict, required: true}
+  slack_dm: {type: dict}
   verification_tools: {type: list}
   webhook_wake: {type: boolean}
   credential_provider: {type: string}
