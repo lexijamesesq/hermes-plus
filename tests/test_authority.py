@@ -77,6 +77,29 @@ class Authority(unittest.TestCase):
         self.assertEqual(direction["activity_id"], "activity")
         self.assertIs(direction["stop"], False)
 
+    def test_foreign_event_or_graphql_scope_is_rejected(self) -> None:
+        session = self.data["agentSession"]
+        for source, record, field in (
+            ("webhook workspace", self.payload, "organizationId"),
+            ("webhook app", self.payload, "appUserId"),
+            ("API workspace", self.data["organization"], "id"),
+            ("API viewer", self.data, "viewer"),
+            ("session app", session, "appUser"),
+            ("issue team", session["issue"]["team"], "id"),
+        ):
+            other = (
+                {"id": "foreign", "app": True}
+                if field in ("viewer", "appUser")
+                else "foreign"
+            )
+            with patch.dict(record, {field: other}):
+                for action in ("created", "prompted"):
+                    with (
+                        self.subTest(source=source, action=action),
+                        self.assertRaises(Rejected),
+                    ):
+                        self.event(action)
+
     def test_latest_automated_delegation_is_rejected(self) -> None:
         self.data["agentSession"]["issue"]["history"]["nodes"].append(
             dict(self.change, createdAt="2026-12-18T18:00:01Z", botActor={"id": "bot"})
