@@ -224,7 +224,8 @@ async def run(
                     op = "ask"
                     args.update(revision=1, question="Which comparison?")
             name = "read_file" if op == "read" else "linear_session_" + op
-            if not any(t["function"]["name"] == name for t in b["tools"]):
+            visible = {t["function"]["name"] for t in b["tools"]}
+            if name not in visible and "tool_call" in visible:
                 args = {"calls": [dict(name=name, arguments=args)]}
                 name = "tool_call"
             delta = dict(
@@ -382,7 +383,10 @@ async def run(
                     if independent == "no-grant":
                         assert '"accepted": false' in denial, denial
                     else:
-                        assert "not available" in denial, denial
+                        assert (
+                            "linear_session_start" in denial
+                            and "does not exist" in denial
+                        ), denial
                     print(f"{independent}: refused pickup with skill loaded")
                     return
                 if independent == "no-read":
