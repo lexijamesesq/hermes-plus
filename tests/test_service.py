@@ -53,20 +53,32 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         return result
 
     async def test_interrupted_plan_keeps_one_opening_activity(self) -> None:
+        await self.check_opening(interrupt_at=UPDATE)
+
+    async def test_interrupted_note_is_sent_only_after_session_is_found(self) -> None:
+        await self.check_opening(interrupt_at=POST)
+
+    async def check_opening(self, interrupt_at: str) -> None:
+        interrupted = False
+        visible = True
         notes: list[dict[str, Any]] = []
         plans: list[dict[str, Any]] = []
 
         def linear(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            nonlocal interrupted
             if query == CREATE:
                 return {"agentSessionCreateOnIssue": {"agentSession": {"id": "sid"}}}
+            if query == interrupt_at and not interrupted:
+                interrupted = True
+                raise LinearError("interrupted opening")
             if query == POST:
                 notes.append({"content": variables["input"]["content"]})
             elif query == UPDATE:
                 plans.append(variables["input"])
-                if len(plans) == 1:
-                    raise LinearError("interrupted update")
             else:
                 self.assertEqual(variables["id"], "sid")
+                if not visible:
+                    return {"agentSession": None}
                 return {
                     "agentSession": {
                         "activities": {"nodes": [{"id": "opening"}] if notes else []}
@@ -78,6 +90,12 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.api.side_effect = [{"run_id": "run"}, {"session_id": "session"}]
         self.assertFalse((await self.submit())["success"])
         self.api.assert_not_called()
+        if interrupt_at == POST:
+            visible = False
+            self.assertFalse((await self.submit())["success"])
+            self.api.assert_not_called()
+            self.assertFalse(notes)
+            visible = True
         self.assertTrue((await self.submit())["success"])
         self.assertEqual(len(notes), 1)
         self.assertEqual(plans[-1]["summary"], "Check")
