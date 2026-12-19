@@ -141,6 +141,10 @@ async def run(
                     else "stopping",
                 ),
             )
+            if sid == "no-delegate":
+                data["agentSession"]["issue"]["delegate"] = None
+            elif sid == "empty-history":
+                data["agentSession"]["issue"]["history"]["nodes"] = []
         elif op == "Verify":
             data.update(viewer=viewer, issue=issue)
         elif op == "Start":
@@ -481,6 +485,8 @@ async def run(
                 for sid in (
                     "forged",
                     "unassigned",
+                    "no-delegate",
+                    "empty-history",
                     "stopping",
                     "automated",
                     "mention",
