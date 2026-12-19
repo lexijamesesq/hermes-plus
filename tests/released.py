@@ -5,6 +5,8 @@ import asyncio
 import hmac
 import json
 import os
+import re
+import secrets
 import shutil
 import tarfile
 import tempfile
@@ -123,6 +125,11 @@ async def run(
             return web.json_response({"errors": [{}]})
         return web.json_response({"data": data})
 
+    report = home / "report.txt"
+    job_ref = secrets.token_hex(6)
+    if independent:
+        report.write_text(f"Overdue job {job_ref}\nPRIVATE_NOTES")
+
     west = asyncio.Event()
     correct = asyncio.Event()
     delay = asyncio.Event()
@@ -139,15 +146,22 @@ async def run(
             and msgs[-1]["role"] == "tool"
             and '"revision": 2' in str(msgs[-1]["content"])
         )
+        evidence = (
+            re.search(r"Overdue job ([0-9a-f]+)", str(msgs[-1]["content"]))
+            if independent and msgs[-1]["role"] == "tool"
+            else None
+        )
         if (
             b.get("tools")
             and msgs[-1]["role"] == "user"
             and "PROSE_ONLY" in str(msgs[-1]["content"])
         ):
             turns.append(str(msgs[-1]["content"]))
-        elif b.get("tools") and (msgs[-1]["role"] == "user" or after_progress):
+        elif b.get("tools") and (
+            msgs[-1]["role"] == "user" or after_progress or evidence
+        ):
             msg = str(msgs[-1]["content"])
-            if not after_progress:
+            if msgs[-1]["role"] == "user":
                 turns.append(msg)
             args: dict[str, Any] = {"issue": "ticket"}
             plan = [dict(content="Identify overdue jobs", status="inProgress")]
@@ -166,11 +180,14 @@ async def run(
                 if "LONG_READ" in msg:
                     reading.set()
                     await delay.wait()
-                if independent and not after_progress:
+                if after_progress:
+                    op = "read"
+                    args = {"path": str(report)}
+                elif independent and not evidence:
                     op = "update"
                     args.update(revision=1, plan=plan, progress="Scope confirmed")
-                elif "COMPARE_WEST" in msg or after_progress:
-                    if not after_progress:
+                elif "COMPARE_WEST" in msg or evidence:
+                    if not evidence:
                         west.set()
                         await correct.wait()
                     op = "complete"
@@ -179,8 +196,10 @@ async def run(
                         plan=[
                             dict(content="Identify overdue jobs", status="completed")
                         ],
-                        result="Checked west",
-                        evidence="Source: ticket",
+                        result=f"Overdue job {evidence[1]}"
+                        if evidence
+                        else "Checked west",
+                        evidence="Source: report.txt" if evidence else "Source: ticket",
                     )
                 elif "ONLY_OVERDUE" in msg or "Resume" in msg or "LONG_READ" in msg:
                     op = "complete"
@@ -199,7 +218,7 @@ async def run(
                 else:
                     op = "ask"
                     args.update(revision=1, question="Which comparison?")
-            name = "linear_session_" + op
+            name = "read_file" if op == "read" else "linear_session_" + op
             if not any(t["function"]["name"] == name for t in b["tools"]):
                 args = {"calls": [dict(name=name, arguments=args)]}
                 name = "tool_call"
@@ -314,6 +333,11 @@ async def run(
             platforms=dict(linearsessions=dict(enabled=True, typing_indicator=False)),
             platform_toolsets=dict(linearsessions=["linear-work"]),
         )
+        if independent:
+            # Only in the disposable offline profile. The result must come
+            # from the source read, never from the pickup instruction.
+            config["platform_toolsets"]["linearsessions"].append("file")
+            settings["verification_tools"] = ["read_file"]
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
         if slack:
@@ -326,6 +350,7 @@ async def run(
         else:
             job = create_job(
                 prompt="ORIGIN_TEST",
+                skills=["linear:issue-pickup"] if independent else None,
                 schedule=(
                     datetime.now(timezone.utc) + timedelta(seconds=2)
                 ).isoformat(),
@@ -338,12 +363,13 @@ async def run(
         endpoint = str(server.make_url("/graphql"))
         async with gateway(home, endpoint):
             if independent:
-                await wait_for_body("Checked west\n\nSource: ticket")
-                assert bodies() == [
-                    "FINDING_TEST",
-                    "Scope confirmed",
-                    "Checked west\n\nSource: ticket",
-                ]
+                outcome = f"Overdue job {job_ref}\n\nSource: report.txt"
+                await wait_for_body(outcome)
+                assert bodies() == ["FINDING_TEST", "Scope confirmed", outcome]
+                assert "linear_session_start" in turns[0], "Missing pickup guidance"
+                assert "linear:issue-pickup" not in turns[1], (
+                    "Scheduled skill leaked into work"
+                )
                 assert starts == ["ticket"] and len(turns) == 2 and not failures
                 assert [w["content"]["type"] for w in writes] == [
                     "thought",

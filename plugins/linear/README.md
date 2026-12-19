@@ -46,6 +46,27 @@ issue work. Give it only reviewed synchronous reads and the issue tools.
 Use the actual registered read names in `verification_tools` and separately
 enable the corresponding toolsets in Hermes. Check the resolved list.
 
+### Picking up work from an existing routine
+
+The callback plugin provides the read-only Hermes skill `linear:issue-pickup`.
+Load it with `skill_view` when a chat takes up an issue. For scheduled work,
+add it to the existing job's skills and give that job the `linear-work`
+toolset alongside its usual discovery tools. Allow the job's exact ID in
+the plugin settings, for example `origins: {cron: ["a1b2c3d4e5f6"]}`.
+Keep the routine's own instructions for choosing work. Document which
+sources the private worker can check. The skill supplies no permissions,
+creates no jobs and does not scan a board.
+
+The routine can finish its normal checks, select one ready issue and
+nominate it as its last step. A run without work needs no session. The
+private turn receives the finding and plan, so include the requested
+outcome and the source for checking it. Verify the session and result
+on the issue. To withdraw access, remove the job ID from the grant and
+the skill and toolset from the job. Restart the gateway after changing
+plugin settings.
+
+### Slack pickup
+
 For optional pickup in a private Slack conversation, enable the same
 toolset for Slack and grant one human and their direct message in the
 primary Slack workspace. Keep the existing Slack adapter and its own
