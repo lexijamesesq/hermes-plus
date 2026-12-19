@@ -168,3 +168,34 @@ class Credentials(unittest.TestCase):
                         send.call_args.args[0].get_header("Authorization"),
                         f"Bearer {expected}",
                     )
+
+    def test_late_401_does_not_hide_rejection_of_new_token(self) -> None:
+        ctx = Mock()
+        ctx.get_config.side_effect = {"credential_provider": "app"}.get
+        service = Service(ctx)
+        entry = Mock()
+        current = "first"
+
+        def token(rejected: str | None = None) -> str:
+            nonlocal current
+            if rejected == current:
+                current = "fresh"
+            return current
+
+        entry.load.return_value = token
+
+        def delayed(*args: object, **kwargs: object) -> None:
+            nonlocal current
+            if current == "first":
+                current = "second"
+                with self.assertRaises(LinearError):
+                    service.client()("query { viewer }", {})
+            raise HTTPError("https://api.linear.app", 401, "", Message(), None)
+
+        with (
+            patch("linear.service.entry_points", return_value=(entry,)),
+            patch("urllib.request.OpenerDirector.open", side_effect=delayed),
+        ):
+            with self.assertRaises(LinearError):
+                service.client()("query { viewer }", {})
+            self.assertEqual(service.token(), "fresh")

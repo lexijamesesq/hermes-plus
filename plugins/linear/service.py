@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from inspect import signature
+from inspect import Parameter, signature
 from uuid import uuid4
 from threading import Lock
 from requests.exceptions import RequestException
@@ -29,7 +29,9 @@ class Service:
     def __init__(self, ctx: "PluginContext") -> None:
         self.ctx = ctx
         self._provider = ctx.get_config("credential_provider")
-        self._rejected: str | None = None
+        self._credential_lock = Lock()
+        self._last_token: str | None = None
+        self._rejected = False
         self.pickup_lock = Lock()
         self.scope = tuple(
             ctx.get_config(k) for k in ("workspace", "app", "team", "operator")
@@ -42,13 +44,26 @@ class Service:
             return str(get_scoped_secret("LINEAR_AGENT_TOKEN") or "")
         (provider,) = entry_points(group="hermes_plus.linear_credentials", name=name)
         get_token = provider.load()
-        rejected, self._rejected = self._rejected, None
-        if rejected and "rejected" in signature(get_token).parameters:
-            return str(get_token(rejected=rejected))
-        return str(get_token())
+        with self._credential_lock:
+            options = {}
+            if self._rejected:
+                try:
+                    option = signature(get_token).parameters.get("rejected")
+                except (TypeError, ValueError):
+                    option = None
+                if option and option.kind in (
+                    Parameter.KEYWORD_ONLY,
+                    Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    options["rejected"] = self._last_token
+            self._last_token = str(get_token(**options))
+            self._rejected = False
+            return self._last_token
 
     def _unauthorized(self, token: str) -> None:
-        self._rejected = token
+        with self._credential_lock:
+            if token == self._last_token:
+                self._rejected = True
 
     def client(self) -> Linear:
         return Linear(
