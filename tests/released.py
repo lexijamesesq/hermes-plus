@@ -5,6 +5,8 @@ import asyncio
 import hmac
 import json
 import os
+import re
+import secrets
 import shutil
 import tarfile
 import tempfile
@@ -19,7 +21,11 @@ from gateway_restart import gateway
 
 
 async def run(
-    home: Path, archive: str | None, independent: bool, resume: str, slack: str | None
+    home: Path,
+    archive: str | None,
+    independent: str | None,
+    resume: str,
+    slack: str | None,
 ) -> None:
     revoked = slack not in (None, "intact")
     os.environ["HERMES_HOME"] = str(home)
@@ -39,6 +45,7 @@ async def run(
     starts: list[str] = []
     failures: list[str] = []
     refused: list[str] = []
+    receipts: asyncio.Queue[str] = asyncio.Queue()
     receipt = asyncio.Event()
     resume_delivery = asyncio.Event()
     lookups: list[str] = []
@@ -123,6 +130,11 @@ async def run(
             return web.json_response({"errors": [{}]})
         return web.json_response({"data": data})
 
+    report = home / "report.txt"
+    job_ref = secrets.token_hex(6)
+    if independent:
+        report.write_text(f"Overdue job {job_ref}\nPRIVATE_NOTES")
+
     west = asyncio.Event()
     correct = asyncio.Event()
     delay = asyncio.Event()
@@ -139,15 +151,22 @@ async def run(
             and msgs[-1]["role"] == "tool"
             and '"revision": 2' in str(msgs[-1]["content"])
         )
+        evidence = (
+            re.search(r"Overdue job ([0-9a-f]+)", str(msgs[-1]["content"]))
+            if independent and msgs[-1]["role"] == "tool"
+            else None
+        )
         if (
             b.get("tools")
             and msgs[-1]["role"] == "user"
             and "PROSE_ONLY" in str(msgs[-1]["content"])
         ):
             turns.append(str(msgs[-1]["content"]))
-        elif b.get("tools") and (msgs[-1]["role"] == "user" or after_progress):
+        elif b.get("tools") and (
+            msgs[-1]["role"] == "user" or after_progress or evidence
+        ):
             msg = str(msgs[-1]["content"])
-            if not after_progress:
+            if msgs[-1]["role"] == "user":
                 turns.append(msg)
             args: dict[str, Any] = {"issue": "ticket"}
             plan = [dict(content="Identify overdue jobs", status="inProgress")]
@@ -166,11 +185,14 @@ async def run(
                 if "LONG_READ" in msg:
                     reading.set()
                     await delay.wait()
-                if independent and not after_progress:
+                if after_progress:
+                    op = "read"
+                    args = {"path": str(report)}
+                elif independent and not evidence:
                     op = "update"
                     args.update(revision=1, plan=plan, progress="Scope confirmed")
-                elif "COMPARE_WEST" in msg or after_progress:
-                    if not after_progress:
+                elif "COMPARE_WEST" in msg or evidence:
+                    if not evidence:
                         west.set()
                         await correct.wait()
                     op = "complete"
@@ -179,8 +201,10 @@ async def run(
                         plan=[
                             dict(content="Identify overdue jobs", status="completed")
                         ],
-                        result="Checked west",
-                        evidence="Source: ticket",
+                        result=f"Overdue job {evidence[1]}"
+                        if evidence
+                        else "Checked west",
+                        evidence="Source: report.txt" if evidence else "Source: ticket",
                     )
                 elif "ONLY_OVERDUE" in msg or "Resume" in msg or "LONG_READ" in msg:
                     op = "complete"
@@ -199,8 +223,9 @@ async def run(
                 else:
                     op = "ask"
                     args.update(revision=1, question="Which comparison?")
-            name = "linear_session_" + op
-            if not any(t["function"]["name"] == name for t in b["tools"]):
+            name = "read_file" if op == "read" else "linear_session_" + op
+            visible = {t["function"]["name"] for t in b["tools"]}
+            if name not in visible and "tool_call" in visible:
                 args = {"calls": [dict(name=name, arguments=args)]}
                 name = "tool_call"
             delta = dict(
@@ -215,6 +240,8 @@ async def run(
                 ],
             )
         elif msgs[-1]["role"] == "tool":
+            if independent:
+                receipts.put_nowait(str(msgs[-1]["content"]))
             if slack and '"accepted": false' in str(msgs[-1]["content"]):
                 refused.append(str(msgs[-1]["content"]))
             print("tool receipt", str(msgs[-1]["content"])[:170], flush=True)
@@ -314,6 +341,13 @@ async def run(
             platforms=dict(linearsessions=dict(enabled=True, typing_indicator=False)),
             platform_toolsets=dict(linearsessions=["linear-work"]),
         )
+        if independent:
+            # Only in the disposable offline profile. The result must come
+            # from the source read, never from the pickup instruction.
+            config["platform_toolsets"]["linearsessions"].append("file")
+            settings["verification_tools"] = (
+                [] if independent == "no-read" else ["read_file"]
+            )
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
         if slack:
@@ -326,24 +360,54 @@ async def run(
         else:
             job = create_job(
                 prompt="ORIGIN_TEST",
+                skills=["linear:issue-pickup"] if independent else None,
                 schedule=(
                     datetime.now(timezone.utc) + timedelta(seconds=2)
                 ).isoformat(),
                 repeat=1,
                 deliver="local",
-                enabled_toolsets=["linear-work"],
+                enabled_toolsets=["file"]
+                if independent == "no-tools"
+                else ["linear-work"],
             )
-            settings["origins"]["cron"].append(job["id"])
+            if independent != "no-grant":
+                settings["origins"]["cron"].append(job["id"])
         path.write_text(json.dumps(config))
         endpoint = str(server.make_url("/graphql"))
         async with gateway(home, endpoint):
             if independent:
-                await wait_for_body("Checked west\n\nSource: ticket")
-                assert bodies() == [
-                    "FINDING_TEST",
-                    "Scope confirmed",
-                    "Checked west\n\nSource: ticket",
-                ]
+                if independent in ("no-grant", "no-tools"):
+                    denial = await asyncio.wait_for(receipts.get(), 15)
+                    assert "linear_session_start" in turns[0]
+                    assert not starts and not writes and len(turns) == 1
+                    if independent == "no-grant":
+                        assert '"accepted": false' in denial, denial
+                    else:
+                        assert (
+                            "linear_session_start" in denial
+                            and "does not exist" in denial
+                        ), denial
+                    print(f"{independent}: refused pickup with skill loaded")
+                    return
+                if independent == "no-read":
+                    await wait_for_body(
+                        "The turn ended without a public result. Send a follow-up here to continue."
+                    )
+                    assert '"nominated": true' in receipts.get_nowait()
+                    assert (
+                        "Only configured reads are available" in receipts.get_nowait()
+                    )
+                    assert starts == ["ticket"] and job_ref not in str(writes)
+                    assert not any(w["content"]["type"] == "response" for w in writes)
+                    print("Missing read grant prevented completion")
+                    return
+                outcome = f"Overdue job {job_ref}\n\nSource: report.txt"
+                await wait_for_body(outcome)
+                assert bodies() == ["FINDING_TEST", "Scope confirmed", outcome]
+                assert "linear_session_start" in turns[0], "Missing pickup guidance"
+                assert "linear:issue-pickup" not in turns[1], (
+                    "Scheduled skill leaked into work"
+                )
                 assert starts == ["ticket"] and len(turns) == 2 and not failures
                 assert [w["content"]["type"] for w in writes] == [
                     "thought",
@@ -528,7 +592,12 @@ async def run(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", nargs="?")
-    parser.add_argument("--independent", action="store_true")
+    parser.add_argument(
+        "--independent",
+        nargs="?",
+        const="allowed",
+        choices=["allowed", "no-grant", "no-tools", "no-read"],
+    )
     parser.add_argument("--plain", action="store_true")
     parser.add_argument(
         "--slack",

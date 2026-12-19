@@ -60,3 +60,11 @@ consumer-released: package
 	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
 		$(HERMES) tests/released.py /work/linear.tar.gz --slack
+
+.PHONY: consumer-pickup
+consumer-pickup: package
+	for access in allowed no-grant no-tools no-read; do \
+		$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
+			--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+			$(HERMES) tests/released.py /work/linear.tar.gz --independent $$access || exit 1; \
+	done
