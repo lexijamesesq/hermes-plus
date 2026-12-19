@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientSession, web
@@ -489,6 +490,11 @@ class Callback(BasePlatformAdapter):
 
 
 def register_callback(ctx: "PluginContext") -> None:
+    ctx.register_skill(
+        "issue-pickup",
+        Path(__file__).parent / "skills" / "issue-pickup" / "SKILL.md",
+        "Hand an existing Linear issue to its own session when you take responsibility for the work.",
+    )
     credentials = Credentials(ctx.get_config("credential_provider"))
     adapter: Callback | None = None
     nominations: dict[tuple[str, str], tuple[Change, dict[str, str] | None]] = {}

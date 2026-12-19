@@ -21,7 +21,11 @@ from gateway_restart import gateway
 
 
 async def run(
-    home: Path, archive: str | None, independent: bool, resume: str, slack: str | None
+    home: Path,
+    archive: str | None,
+    independent: str | None,
+    resume: str,
+    slack: str | None,
 ) -> None:
     revoked = slack not in (None, "intact")
     os.environ["HERMES_HOME"] = str(home)
@@ -41,6 +45,7 @@ async def run(
     starts: list[str] = []
     failures: list[str] = []
     refused: list[str] = []
+    receipts: asyncio.Queue[str] = asyncio.Queue()
     receipt = asyncio.Event()
     resume_delivery = asyncio.Event()
     lookups: list[str] = []
@@ -234,6 +239,8 @@ async def run(
                 ],
             )
         elif msgs[-1]["role"] == "tool":
+            if independent:
+                receipts.put_nowait(str(msgs[-1]["content"]))
             if slack and '"accepted": false' in str(msgs[-1]["content"]):
                 refused.append(str(msgs[-1]["content"]))
             print("tool receipt", str(msgs[-1]["content"])[:170], flush=True)
@@ -337,7 +344,9 @@ async def run(
             # Only in the disposable offline profile. The result must come
             # from the source read, never from the pickup instruction.
             config["platform_toolsets"]["linearsessions"].append("file")
-            settings["verification_tools"] = ["read_file"]
+            settings["verification_tools"] = (
+                [] if independent == "no-read" else ["read_file"]
+            )
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
         if slack:
@@ -356,13 +365,38 @@ async def run(
                 ).isoformat(),
                 repeat=1,
                 deliver="local",
-                enabled_toolsets=["linear-work"],
+                enabled_toolsets=["file"]
+                if independent == "no-tools"
+                else ["linear-work"],
             )
-            settings["origins"]["cron"].append(job["id"])
+            if independent != "no-grant":
+                settings["origins"]["cron"].append(job["id"])
         path.write_text(json.dumps(config))
         endpoint = str(server.make_url("/graphql"))
         async with gateway(home, endpoint):
             if independent:
+                if independent in ("no-grant", "no-tools"):
+                    denial = await asyncio.wait_for(receipts.get(), 15)
+                    assert "linear_session_start" in turns[0]
+                    assert not starts and not writes and len(turns) == 1
+                    if independent == "no-grant":
+                        assert '"accepted": false' in denial, denial
+                    else:
+                        assert "not available" in denial, denial
+                    print(f"{independent}: refused pickup with skill loaded")
+                    return
+                if independent == "no-read":
+                    await wait_for_body(
+                        "The turn ended without a public result. Send a follow-up here to continue."
+                    )
+                    assert '"nominated": true' in receipts.get_nowait()
+                    assert (
+                        "Only configured reads are available" in receipts.get_nowait()
+                    )
+                    assert starts == ["ticket"] and job_ref not in str(writes)
+                    assert not any(w["content"]["type"] == "response" for w in writes)
+                    print("Missing read grant prevented completion")
+                    return
                 outcome = f"Overdue job {job_ref}\n\nSource: report.txt"
                 await wait_for_body(outcome)
                 assert bodies() == ["FINDING_TEST", "Scope confirmed", outcome]
@@ -554,7 +588,12 @@ async def run(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("archive", nargs="?")
-    parser.add_argument("--independent", action="store_true")
+    parser.add_argument(
+        "--independent",
+        nargs="?",
+        const="allowed",
+        choices=["allowed", "no-grant", "no-tools", "no-read"],
+    )
     parser.add_argument("--plain", action="store_true")
     parser.add_argument(
         "--slack",

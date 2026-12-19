@@ -18,12 +18,21 @@ Use only synthetic identities and disposable profiles.
 | `make validate` | The pinned Hermes CLI validates the plugin manifest and default registrations. |
 | `make installed` | The working plugin loads into fresh Hermes profiles. Scenarios exercise gateway behavior with a simulated model and provider. |
 | `make released` | The gateway handles signed replies, interruption and independent pickup. |
+| `make consumer-pickup` | The archive loads the scheduled pickup skill and exercises it with and without the job, toolset and read grants. |
 | `make consumer-released` | The committed archive handles signed input across a gateway restart. |
 | `make typecheck` | Strict mypy checks production and tests against the real Hermes image. |
 | `make verify` | Unit, signed callback and installed scenarios pass along with plugin validation and strict type checking. |
 | `make package` | Git can export the committed Linear directory and license into `dist/linear.tar.gz`. Uncommitted changes stay out. |
 | `make consumer-smoke` | The committed archive installs without a source mount and completes one issue through Hermes tools. |
 | `make consumer` | The committed archive passes the interactive callback scenario and the installed suite. |
+
+Run `make consumer-pickup` locally with the default image. For the same
+isolated check on Hermes 1.0.7 use the alternate image below. This checks
+one workflow and does not change the supported version.
+
+```sh
+make consumer-pickup HERMES=nousresearch/hermes-agent@sha256:23c880e74ba785f7a6a39455a712bf2a1d4c798d63aa29034919a1464383c68f
+```
 
 Use the standard library’s `unittest` for focused behavior and isolated
 processes for Hermes scenarios that share global registries. Keep external
