@@ -22,6 +22,15 @@ UPDATE = "mutation($id:String!,$input:AgentSessionUpdateInput!){agentSessionUpda
 POST = "mutation($input:AgentActivityCreateInput!){agentActivityCreate(input:$input){success}}"
 
 
+OPENING = """
+query Opening($id: String!) {
+  agentSession(id: $id) {
+    activities(first: 1, filter: {type: {eq: "thought"}}) { nodes { id } }
+  }
+}
+"""
+
+
 class Issue:
     sid: str
     activity_id: str | None = None
@@ -37,11 +46,21 @@ class Issue:
             ]["agentSession"]["id"]
         )
 
-    def announce(self, finding: str, title: str, steps: list[str]) -> None:
-        self.post("thought", finding)
+    def announce(
+        self, finding: str, title: str, steps: list[str], *, retry: bool
+    ) -> None:
+        posted = False
+        if retry:
+            session = self.linear(OPENING, {"id": self.sid}).get("agentSession")
+            if not session:
+                raise LinearError("Linear did not return the existing session.")
+            # Before launch the opening note is the only thought we can have sent.
+            posted = bool(session["activities"]["nodes"])
+        if not posted:
+            self.post("thought", finding)
         plan = [dict(content=s, status="pending") for s in steps]
         plan[0]["status"] = "inProgress"
-        self.linear(UPDATE, {"id": self.sid, "input": {"title": title, "plan": plan}})
+        self.linear(UPDATE, {"id": self.sid, "input": {"summary": title, "plan": plan}})
 
     def start(self, issue: str, finding: str) -> None:
         self.launch(

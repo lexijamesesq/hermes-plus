@@ -196,7 +196,7 @@ if mode == "plan":
     assert any(
         field == "agentSessionUpdate"
         and values["id"] == sid
-        and values["input"].get("title") == "Publish operator release note"
+        and values["input"].get("summary") == "Publish operator release note"
         for field, values in events[:published_at]
     )
     assert len(plans) == 3 and all(len(plan) == 2 for plan in plans)
