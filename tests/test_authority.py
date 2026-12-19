@@ -1,11 +1,14 @@
 """Verify that Linear authority comes from the retrieved session and activity."""
 
 import io
+from email.message import Message
 import json
 import unittest
 from typing import Any
-from unittest.mock import patch
-from urllib.error import URLError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
+
+from linear.service import Service
 
 from linear.linear import Linear, LinearError, Rejected
 
@@ -130,3 +133,90 @@ class Authority(unittest.TestCase):
         ):
             self.client.event(self.payload, "workspace", "app", "team", "operator")
         self.assertNotIsInstance(failure.exception, Rejected)
+
+
+class Credentials(unittest.TestCase):
+    def test_rejection_informs_next_lookup_without_replaying_write(self) -> None:
+        def token(rejected: str | None = None) -> str:
+            return "new" if rejected == "old" else "old"
+
+        def legacy(**kwargs: object) -> str:
+            self.assertFalse(kwargs)
+            return "old"
+
+        def positional(rejected: str | None = None, /) -> str:
+            return "old"
+
+        opaque = Mock(side_effect=legacy)
+        opaque.__signature__ = "unavailable"
+        for status, provider, expected in (
+            (401, token, "new"),
+            (403, token, "old"),
+            (401, lambda: "old", "old"),
+            (401, legacy, "old"),
+            (401, positional, "old"),
+            (401, opaque, "old"),
+        ):
+            with self.subTest(status=status, provider=provider):
+                ctx = Mock()
+                ctx.get_config.side_effect = {"credential_provider": "app"}.get
+                service = Service(ctx)
+                entry = Mock()
+                entry.load.return_value = provider
+                failure = HTTPError(
+                    "https://api.linear.app", status, "", Message(), None
+                )
+                response = io.BytesIO(b'{"data":{"ok":true}}')
+                with (
+                    patch("linear.service.entry_points", return_value=(entry,)),
+                    patch(
+                        "urllib.request.OpenerDirector.open",
+                        side_effect=[failure, response],
+                    ) as send,
+                ):
+                    with self.assertRaises(LinearError):
+                        service.client()("mutation { publish }", {})
+                    self.assertEqual(send.call_count, 1)
+                    service.client()("query { viewer }", {})
+                    self.assertEqual(
+                        send.call_args.args[0].get_header("Authorization"),
+                        f"Bearer {expected}",
+                    )
+
+    def test_late_401_does_not_hide_rejection_of_new_token(self) -> None:
+        self.check_late_rejection(False, "second")
+        self.check_late_rejection(True, "fresh")
+
+    def check_late_rejection(self, also_rejected: bool, expected: str) -> None:
+        ctx = Mock()
+        ctx.get_config.side_effect = {"credential_provider": "app"}.get
+        service = Service(ctx)
+        entry = Mock()
+        current = "first"
+
+        def token(rejected: str | None = None) -> str:
+            nonlocal current
+            if rejected == current:
+                current = "fresh"
+            return current
+
+        entry.load.return_value = token
+
+        def delayed(*args: object, **kwargs: object) -> None:
+            nonlocal current
+            if current == "first":
+                current = "second"
+                if also_rejected:
+                    with self.assertRaises(LinearError):
+                        service.client()("query { viewer }", {})
+                else:
+                    self.assertEqual(service.token(), "second")
+            raise HTTPError("https://api.linear.app", 401, "", Message(), None)
+
+        with (
+            patch("linear.service.entry_points", return_value=(entry,)),
+            patch("urllib.request.OpenerDirector.open", side_effect=delayed),
+        ):
+            with self.assertRaises(LinearError):
+                service.client()("query { viewer }", {})
+            self.assertEqual(service.token(), expected)

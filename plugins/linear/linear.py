@@ -4,7 +4,7 @@ import datetime
 import json
 from collections.abc import Callable
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -103,7 +103,9 @@ class Linear:
         self,
         token_callable: Callable[[], str],
         endpoint: str = "https://api.linear.app/graphql",
+        unauthorized: Callable[[str], None] | None = None,
     ) -> None:
+        self._unauthorized = unauthorized
         target = urlsplit(endpoint)
         local = target.hostname in ("127.0.0.1", "::1", "localhost")
         if endpoint != "https://api.linear.app/graphql" and not (
@@ -137,7 +139,11 @@ class Linear:
         try:
             with self._opener.open(request, timeout=10) as response:
                 payload = json.load(response)
-        except (URLError, OSError, ValueError):
+        except (URLError, OSError, ValueError) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+                if exc.code == 401 and self._unauthorized:
+                    self._unauthorized(token)
             raise LinearError("The Linear API request failed.") from None
         data = _object(payload).get("data")
         if _object(payload).get("errors") or not isinstance(data, dict) or not data:

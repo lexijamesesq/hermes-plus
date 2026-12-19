@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from inspect import Parameter, signature
 from uuid import uuid4
 from threading import Lock
 from requests.exceptions import RequestException
@@ -27,6 +28,10 @@ def refused(error: str) -> Json:
 class Service:
     def __init__(self, ctx: "PluginContext") -> None:
         self.ctx = ctx
+        self._provider = ctx.get_config("credential_provider")
+        self._credential_lock = Lock()
+        self._last_token: str | None = None
+        self._rejected = False
         self.pickup_lock = Lock()
         self.scope = tuple(
             ctx.get_config(k) for k in ("workspace", "app", "team", "operator")
@@ -34,17 +39,37 @@ class Service:
         self.task: asyncio.Task[None] | None = None
 
     def token(self) -> str:
-        name = self.ctx.get_config("credential_provider")
+        name = self._provider
         if not name:
             return str(get_scoped_secret("LINEAR_AGENT_TOKEN") or "")
         (provider,) = entry_points(group="hermes_plus.linear_credentials", name=name)
-        return str(provider.load()())
+        get_token = provider.load()
+        with self._credential_lock:
+            options = {}
+            if self._rejected:
+                try:
+                    option = signature(get_token).parameters.get("rejected")
+                except (TypeError, ValueError):
+                    option = None
+                if option and option.kind in (
+                    Parameter.KEYWORD_ONLY,
+                    Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    options["rejected"] = self._last_token
+            self._last_token = str(get_token(**options))
+            self._rejected = False
+            return self._last_token
+
+    def _unauthorized(self, token: str) -> None:
+        with self._credential_lock:
+            if token == self._last_token:
+                self._rejected = True
 
     def client(self) -> Linear:
-
         return Linear(
             self.token,
             self.ctx.get_config("linear_endpoint", "https://api.linear.app/graphql"),
+            self._unauthorized if self._provider else None,
         )
 
     def slack_allowed(self, origin: Json) -> bool:
