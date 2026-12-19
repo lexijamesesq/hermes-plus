@@ -51,8 +51,9 @@ released:
 	for change in scalar plugin native workspace; do \
 		$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --slack $$change || exit 1; \
 	done
-	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --delegated
-	$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --delegation-stop
+	for change in work stop missing off revoked interrupted; do \
+		$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --delegated $$change || exit 1; \
+	done
 
 .PHONY: consumer-released
 consumer-released: package

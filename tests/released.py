@@ -32,6 +32,8 @@ async def run(
     delegated = delegation is not None
     race = delegation == "stop"
     checking = asyncio.Event()
+    revoked_check = asyncio.Event()
+    started = asyncio.Event()
     os.environ["HERMES_HOME"] = str(home)
     from cron.jobs import create_job
 
@@ -76,6 +78,15 @@ async def run(
         issue = dict(id="ticket", archivedAt=None, team={"id": "team"})
         if op == "Delegation":
             sid = args["session"]
+            if sid == "broken":
+                return web.json_response(
+                    {"data": dict(viewer=viewer, agentSession={"id": sid})}
+                )
+            if receipt.is_set() and delegation == "revoked":
+                revoked_check.set()
+                sid_owner = "other"
+            else:
+                sid_owner = "app"
             if race and sid == "session":
                 checking.set()
                 await delay.wait()
@@ -119,7 +130,7 @@ async def run(
                                 )
                             ]
                         },
-                        delegate=dict(id="app" if sid != "unassigned" else "other"),
+                        delegate=dict(id=sid_owner if sid != "unassigned" else "other"),
                     ),
                     archivedAt=None,
                     dismissedAt=None,
@@ -233,6 +244,9 @@ async def run(
             msg = str(msgs[-1]["content"])
             if msgs[-1]["role"] == "user":
                 turns.append(msg)
+                if delegation == "interrupted":
+                    started.set()
+                    await delay.wait()
             args: dict[str, Any] = {"issue": "ticket"}
             plan = [dict(content="Identify overdue jobs", status="inProgress")]
             if "ORIGIN_TEST" in msg or (delegated and msgs[-1]["role"] == "user"):
@@ -362,7 +376,7 @@ async def run(
                 content={"body": "PRIVATE_PAYLOAD"},
             ),
         )
-        if delegated and key != "stop":
+        if delegated and key not in ("stop", "note"):
             data.update(action="created", promptContext="PRIVATE_PAYLOAD")
             del data["agentActivity"]
             data["agentSession"].update(id=key, creatorId="operator")
@@ -420,7 +434,8 @@ async def run(
         path = home / "config.yaml"
         path.write_text(json.dumps(config))
         if delegated:
-            settings["delegation"] = True
+            if delegation != "missing":
+                settings["delegation"] = delegation != "off"
         elif slack:
             (home / "slack-test").write_text("U123,U999")
             settings.update(
@@ -454,6 +469,13 @@ async def run(
                     except OSError:
                         await asyncio.sleep(0.1)
                 await send("session", 403, invalid="signature")
+                if delegation in ("off", "missing"):
+                    await send("session")
+                    await asyncio.sleep(1)
+                    assert not writes and not turns and not starts and not plans
+                    print("Delegation disabled:", delegation)
+                    return
+                await send("broken", 503)
                 await send("session", invalid="agentSession.sourceCommentId")
                 await send("session", invalid="agentSession.sourceMetadata")
                 for sid in (
@@ -488,8 +510,31 @@ async def run(
                 await asyncio.wait_for(receipt.wait(), 10)
                 assert time.monotonic() - start < 10
                 assert not turns
+                if delegation == "interrupted":
+                    resume_delivery.set()
+                    await asyncio.wait_for(started.wait(), 12)
+            delay.set()
             resume_delivery.set()
             async with gateway(home, endpoint):
+                if delegation == "revoked":
+                    await asyncio.wait_for(revoked_check.wait(), 12)
+                    await asyncio.sleep(1)
+                    assert not turns and not bodies() and not plans
+                    print("Revoked delegation did not resume.")
+                    return
+                if delegation == "interrupted":
+                    while not bodies():
+                        await asyncio.sleep(0.1)
+                    assert (
+                        len(turns) == 1
+                        and len(bodies()) == 1
+                        and "Resume" in bodies()[0]
+                    )
+                    assert writes[-1]["content"]["type"] == "error"
+                    await send("note")
+                    assert "Work remains stopped" in bodies()[-1] and len(turns) == 1
+                    print("Interrupted work stayed stopped without replay.")
+                    return
                 await wait_for_body(f"Overdue job {job_ref}\n\nSource: report.txt")
                 await send("session")
                 assert (
@@ -740,10 +785,11 @@ if __name__ == "__main__":
         choices=["intact", "scalar", "plugin", "native", "workspace"],
     )
     parser.add_argument(
-        "--delegated", dest="delegation", action="store_const", const="work"
-    )
-    parser.add_argument(
-        "--delegation-stop", dest="delegation", action="store_const", const="stop"
+        "--delegated",
+        dest="delegation",
+        nargs="?",
+        const="work",
+        choices=["work", "stop", "missing", "off", "revoked", "interrupted"],
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:

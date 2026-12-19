@@ -516,15 +516,21 @@ class Linear:
             parent = data["agentSession"]
             target = parent["issue"]
             creator = parent["creator"]
+            if creator is None or target["delegate"] is None:
+                return None
             # Only the signed first event needs history. After admission
             # an unrelated edit can replace the latest change. Recheck
             # the same session and its current permissions on every load.
             if not admitted:
-                (change,) = target["history"]["nodes"]
+                history = target["history"]["nodes"]
+                if history == []:
+                    return None
+                (change,) = history
                 opened = datetime.fromisoformat(parent["createdAt"])
                 if (
                     change["botActor"] is not None
                     or change["actorId"] != operator
+                    or change["toDelegate"] is None
                     or change["toDelegate"]["id"] != app
                     or not datetime.fromisoformat(change["createdAt"])
                     <= opened
@@ -551,8 +557,8 @@ class Linear:
             ):
                 return None
             return Prompt("delegation", False, target["title"])
-        except (KeyError, TypeError, ValueError):
-            return None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProtocolError("Incomplete delegation response") from exc
 
     async def released(
         self,

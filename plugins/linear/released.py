@@ -256,7 +256,10 @@ class Callback(BasePlatformAdapter):
                         ),
                     )
                     self.ctx.spawn_task(self.deliver(issue, "delegation", task))
+                else:
+                    log.info("Delegation did not meet current authorization checks.")
         except (TimeoutError, ProtocolError):
+            log.warning("Could not verify delegation. Requesting webhook retry.")
             raise web.HTTPServiceUnavailable() from None
         return web.Response()
 
