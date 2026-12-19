@@ -51,6 +51,9 @@ released:
 	for change in scalar plugin native workspace; do \
 		$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --slack $$change || exit 1; \
 	done
+	for change in work stop missing off revoked interrupted; do \
+		$(RUN) $(SOURCE) --init --user hermes --env PYTHONPATH=/opt/hermes $(HERMES) tests/released.py --delegated $$change || exit 1; \
+	done
 
 .PHONY: consumer-released
 consumer-released: package
@@ -60,6 +63,9 @@ consumer-released: package
 	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
 		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
 		$(HERMES) tests/released.py /work/linear.tar.gz --slack
+	$(RUN) --init --user hermes --env PYTHONPATH=/opt/hermes \
+		--mount "type=bind,source=$(CURDIR)/dist/linear.tar.gz,target=/work/linear.tar.gz,readonly" \
+		$(HERMES) tests/released.py /work/linear.tar.gz --delegated
 
 .PHONY: consumer-pickup
 consumer-pickup: package

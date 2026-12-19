@@ -37,7 +37,7 @@ agent's first private turn. Only the named human can steer. Configure
 the app credential described below. Route the Linear app's signed
 AgentSessionEvent requests to `POST /webhooks/linear-session` on the
 adapter port through a private upstream behind HTTPS. Do not configure
-the generic webhook route for this path. Keep delegation off.
+the generic webhook route for this path. Leave delegation disabled outside isolated qualification.
 
 Grant the originating job or chat the `linear-work` toolset. The start
 tool nominates an issue. Finish the originating turn successfully before
@@ -96,6 +96,26 @@ Slack handler avoids another connection and model turn. The return is
 best effort. If delivery is uncertain, compare the thread with Linear.
 There is no automatic resend. Removing the Slack origin and DM settings
 and restarting the gateway disables returns, including for open sessions.
+
+To test direct delegation separately, set `delegation: true` in the
+plugin settings. Use a new issue with the app as delegate. Linear opens
+the session. The plugin checks the signed creation event and reads the
+pending session and latest issue change from Linear. The creator can
+represent an assignee when automation runs. Require the operator as
+the change actor too. Reject comment origins and source metadata in
+either the event or session. The latest history entry must delegate to
+the app and span the session creation time. Linear can group edits into
+one entry. This check can miss a delegation if a newer edit arrives
+first. It cannot establish causation from timestamps alone. After
+admission, recheck the saved session and current authority on restart.
+Keep this experiment disabled pending live qualification.
+
+A temporary receipt precedes the first model turn. The agent reads the
+issue through its existing tools and publishes its finding and plan on
+that session. Grant the start tool inside the private session for this
+purpose. It cannot open a second session there. A mention alone grants
+no access. Remove the setting and restart to disable new delegations.
+An existing session can still receive authorized follow-ups.
 
 The signed notification identifies the released activity. The adapter
 checks that record with Linear and uses the author's current text.

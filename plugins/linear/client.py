@@ -268,11 +268,13 @@ class Linear:
             "agentSessionUpdate",
         )
 
-    async def acknowledge(self, token: str, session: str) -> None:
+    async def acknowledge(
+        self, token: str, session: str, body: str = "I received your reply."
+    ) -> None:
         activity = {
             "agentSessionId": session,
             "ephemeral": True,
-            "content": {"type": "thought", "body": "I received your reply."},
+            "content": {"type": "thought", "body": body},
         }
         await self._request(token, PUBLISH, {"input": activity}, "agentActivityCreate")
 
@@ -480,6 +482,83 @@ class Linear:
             except (TypeError, KeyError, ValueError):
                 raise ProtocolError("Incomplete conversation response") from None
         raise ProtocolError("Conversation exceeds the polling limit")
+
+    async def delegation(
+        self,
+        token: str,
+        *,
+        workspace: str,
+        app: str,
+        team: str,
+        issue: str,
+        session: str,
+        operator: str,
+        admitted: bool,
+    ) -> Prompt | None:
+        """Check a new human delegation against current Linear authority."""
+        query = """
+        query Delegation($session: String!) {
+          viewer { id active app organization { id } }
+          agentSession(id: $session) {
+            id archivedAt dismissedAt status createdAt sourceMetadata sourceComment { id } appUser { id }
+            creator { id active app }
+            issue {
+              id archivedAt team { id } delegate { id } title
+              history(first: 1) {
+                nodes { createdAt updatedAt actorId botActor { id } toDelegate { id } }
+              }
+            }
+          }
+        }
+        """
+        data = await self._request(token, query, {"session": session}, None)
+        try:
+            parent = data["agentSession"]
+            target = parent["issue"]
+            creator = parent["creator"]
+            if creator is None or target["delegate"] is None:
+                return None
+            # Only the signed first event needs history. After admission
+            # an unrelated edit can replace the latest change. Recheck
+            # the same session and its current permissions on every load.
+            if not admitted:
+                history = target["history"]["nodes"]
+                if history == []:
+                    return None
+                (change,) = history
+                opened = datetime.fromisoformat(parent["createdAt"])
+                if (
+                    change["botActor"] is not None
+                    or change["actorId"] != operator
+                    or change["toDelegate"] is None
+                    or change["toDelegate"]["id"] != app
+                    or not datetime.fromisoformat(change["createdAt"])
+                    <= opened
+                    <= datetime.fromisoformat(change["updatedAt"])
+                ):
+                    return None
+            if (
+                not self.in_scope(data, target, workspace, app, issue)
+                or target["team"]["id"] != team
+                or target["delegate"]["id"] != app
+                or parent["sourceComment"] is not None
+                or parent["sourceMetadata"] is not None
+                or parent["id"] != session
+                or parent["appUser"]["id"] != app
+                or not (
+                    parent["status"] == "pending"
+                    or (admitted and parent["status"] == "active")
+                )
+                or _closed(parent, target["archivedAt"])
+                or creator["id"] != operator
+                or creator["app"] is not False
+                or creator["active"] is not True
+                or not isinstance(target["title"], str)
+            ):
+                return None
+            return Prompt("delegation", False, target["title"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProtocolError("Incomplete delegation response") from exc
 
     async def released(
         self,
