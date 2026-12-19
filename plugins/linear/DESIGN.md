@@ -28,9 +28,15 @@ The delegated entry check correlates a human change in recent issue history
 with session creation within 30 seconds. That correlation needs live evidence.
 The local scenarios exercise one issue at a time. They do not establish
 concurrent delivery safety or recovery from a lost webhook. The plugin keeps delivered
-activity IDs on the issue binding to skip sequential redelivery. A failed local
-status read or remote send can interrupt monitoring. Check the source before
-restarting work. Cancellation cannot undo an external effect.
+activity IDs on the issue binding to skip sequential redelivery. The plugin saves the
+session ID before launching the run. A matching pickup retry uses that
+session and the same Runs idempotency key. If the session creation response
+itself is lost, inspect Linear before trying again.
+
+A failed status read no longer ends monitoring for other issues. The relay
+supplies Linear with an activity ID for a question or result and checks
+that ID after an unconfirmed write. A Slack failure is logged separately
+after recording the Linear result. Check the thread before resending. Cancellation cannot undo an external effect.
 
 If a read-only run loses its pending question during a restart, the next
 released answer can settle the lost execution through Runs resolve-unknown.

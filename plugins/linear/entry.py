@@ -104,12 +104,23 @@ def register_entry(ctx: PluginContext, submit: Submit) -> None:
         default_platforms=["slack", "cron"],
         schema={
             "name": "issue_pickup",
-            "description": "Submit a discovered issue for ordinary work. Return the receipt in the current reply.",
+            "description": (
+                "Submit a discovered issue for ordinary work. The finding, title, and plan "
+                "are published to Linear and visible to people who can access the issue. "
+                "Use a public-safe summary and keep secrets and private context local. "
+                "Return the receipt in the current reply."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "issue_id": {"type": "string"},
-                    "finding": {"type": "string"},
+                    "finding": {
+                        "type": "string",
+                        "description": (
+                            "A finding safe to publish to Linear. Omit secrets, private "
+                            "Slack or routine content, and raw tool output."
+                        ),
+                    },
                     "title": {"type": "string"},
                     "plan": {"type": "array", "items": {"type": "string"}},
                 },
@@ -131,8 +142,19 @@ def return_to_slack(origin: dict[str, str], message: str) -> str:
     ):
         raise ValueError("An original Slack conversation and thread are required.")
     target = f"slack:{origin['chat_id']}:{origin['thread_id']}"
-    result = send_message_tool({"target": target, "message": message})  # type: ignore[no-untyped-call]
-    return cast(str, result)
+    send = cast(Callable[[dict[str, str]], str], send_message_tool)
+    result = send({"target": target, "message": message})
+    try:
+        receipt = json.loads(result)
+    except (TypeError, ValueError):
+        receipt = None
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("success") is not True
+        or receipt.get("error")
+    ):
+        raise ValueError("Slack did not confirm delivery.")
+    return result
 
 
 def register_progress(ctx: PluginContext, service: Service) -> None:
@@ -149,7 +171,11 @@ def register_progress(ctx: PluginContext, service: Service) -> None:
         default_platforms=["api_server"],
         schema={
             "name": "issue_update",
-            "description": "Share a public decision, progress or blocker and replace the current issue checklist. Keep private context local.",
+            "description": (
+                "Share a decision, progress or blocker and replace the current issue checklist. "
+                "The title, summary, and plan are published to Linear and visible to people "
+                "who can access the issue. Keep secrets, raw tool output, and private context local."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

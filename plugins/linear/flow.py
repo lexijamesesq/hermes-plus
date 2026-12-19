@@ -1,17 +1,16 @@
 """One Linear session maps to one Hermes conversation."""
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from collections.abc import Callable
 
-if TYPE_CHECKING:
-    from .linear import Linear
+from .linear import Linear, LinearError
 
 Json = dict[str, Any]
 INSTRUCTIONS = (
     "Use available issue tools to read the actual issue and relevant discussion. "
     "Name the work and share your own checklist with issue_update on delegation. "
-    "Keep raw tools and private context local. Use issue_update to replace the current plan "
+    "Never publish private conversations, credentials or raw tool output in any activity, question, plan or result. Use issue_update to replace the current plan "
     "when it changes. Ask with clarify only when blocked. After verifying the result at "
     "its source, return only a JSON object with public outcome and evidence strings and "
     "a plan array of {content,status} entries. Use completed or canceled for each step. "
@@ -24,28 +23,27 @@ POST = "mutation($input:AgentActivityCreateInput!){agentActivityCreate(input:$in
 
 
 class Issue:
+    sid: str
+    activity_id: str | None = None
+
     def __init__(self, api: Callable[..., Json], linear: "Linear") -> None:
         self.api, self.linear = api, linear
         self.stopped = False
 
-    def start(
-        self,
-        issue: str,
-        finding: str,
-        title: str,
-        steps: list[str],
-        existing: str | None = None,
-    ) -> None:
-        self.sid = (
-            existing
-            or self.linear(CREATE, {"input": {"issueId": issue}})[
+    def open(self, issue: str) -> str:
+        return str(
+            self.linear(CREATE, {"input": {"issueId": issue}})[
                 "agentSessionCreateOnIssue"
             ]["agentSession"]["id"]
         )
+
+    def announce(self, finding: str, title: str, steps: list[str]) -> None:
         self.post("thought", finding)
         plan = [dict(content=s, status="pending") for s in steps]
         plan[0]["status"] = "inProgress"
         self.linear(UPDATE, {"id": self.sid, "input": {"title": title, "plan": plan}})
+
+    def start(self, issue: str, finding: str) -> None:
         self.launch(
             {
                 "input": f"Issue {issue}. Finding: {finding}",
@@ -63,15 +61,24 @@ class Issue:
         return self.api(self.path)
 
     def post(self, kind: str, body: str) -> None:
-        self.linear(
-            POST,
-            {
-                "input": {
-                    "agentSessionId": self.sid,
-                    "content": dict(type=kind, body=body),
-                }
-            },
-        )
+        data: Json = dict(agentSessionId=self.sid, content=dict(type=kind, body=body))
+        if self.activity_id:
+            data["id"] = self.activity_id
+        try:
+            self.linear(POST, {"input": data})
+        except LinearError:
+            if not self.activity_id:
+                raise
+            # A lost response does not mean Linear discarded the activity.
+            receipt = self.linear(
+                "query($id:String!){agentActivity(id:$id){id agentSession{id}}}",
+                {"id": self.activity_id},
+            )["agentActivity"]
+            if (
+                receipt["id"] != self.activity_id
+                or receipt["agentSession"]["id"] != self.sid
+            ):
+                raise
 
     def stop(self) -> None:
         self.stopped = True

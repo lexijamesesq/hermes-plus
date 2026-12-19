@@ -1,0 +1,109 @@
+"""Verify that Linear authority comes from the retrieved session and activity."""
+
+import io
+import json
+import unittest
+from typing import Any
+from unittest.mock import patch
+from urllib.error import URLError
+
+from linear.linear import Linear, LinearError, Rejected
+
+
+class Authority(unittest.TestCase):
+    def setUp(self) -> None:
+        operator = {"id": "operator", "app": False}
+        app = {"id": "app", "app": True}
+        self.change: dict[str, Any] = {
+            "createdAt": "2026-12-18T18:00:00Z",
+            "actor": operator,
+            "botActor": None,
+            "fromDelegate": None,
+            "toDelegate": app,
+        }
+        self.activity: dict[str, Any] = {
+            "id": "activity",
+            "agentSession": {"id": "session"},
+            "promptAuthor": operator,
+            "user": operator,
+            "content": {
+                "__typename": "AgentActivityPromptContent",
+                "body": "Write for operators.",
+            },
+        }
+        self.data: dict[str, Any] = {
+            "viewer": app,
+            "organization": {"id": "workspace"},
+            "agentSession": {
+                "id": "session",
+                "createdAt": self.change["createdAt"],
+                "appUser": app,
+                "creator": operator,
+                "issue": {
+                    "id": "issue",
+                    "identifier": "SYN-107",
+                    "title": "Verify the release note",
+                    "team": {"id": "team"},
+                    "delegate": app,
+                    "history": {"nodes": [self.change]},
+                },
+            },
+            "agentActivity": self.activity,
+        }
+        self.payload = {
+            "type": "AgentSessionEvent",
+            "organizationId": "workspace",
+            "appUserId": "app",
+            "agentSession": {"id": "session", "issueId": "issue"},
+            "agentActivity": {"id": "activity"},
+        }
+        self.client = Linear(lambda: "synthetic")
+
+    def event(self, action: str) -> dict[str, Any]:
+        response = io.BytesIO(json.dumps({"data": self.data}).encode())
+        with patch("urllib.request.OpenerDirector.open", return_value=response):
+            return self.client.event(
+                dict(self.payload, action=action),
+                "workspace",
+                "app",
+                "team",
+                "operator",
+            )
+
+    def test_operator_delegation_and_direction(self) -> None:
+        self.assertEqual(self.event("created")["issue"], "SYN-107")
+        direction = self.event("prompted")
+        self.assertEqual(direction["text"], "Write for operators.")
+        self.assertEqual(direction["activity_id"], "activity")
+        self.assertIs(direction["stop"], False)
+
+    def test_latest_automated_delegation_is_rejected(self) -> None:
+        self.data["agentSession"]["issue"]["history"]["nodes"].append(
+            dict(self.change, createdAt="2026-12-18T18:00:01Z", botActor={"id": "bot"})
+        )
+        with self.assertRaises(Rejected):
+            self.event("created")
+
+    def test_direction_and_stop_require_the_authoritative_operator(self) -> None:
+        self.activity["promptAuthor"] = {"id": "other-user", "app": False}
+        for signal in (None, "stop"):
+            with self.subTest(signal=signal), self.assertRaises(Rejected):
+                self.activity["signal"] = signal
+                self.event("prompted")
+
+    def test_missing_prompt_lookup_stays_retryable(self) -> None:
+        self.data["agentActivity"] = None
+        with self.assertRaises(LinearError) as failure:
+            self.event("prompted")
+        self.assertNotIsInstance(failure.exception, Rejected)
+
+    def test_transport_failure_stays_retryable(self) -> None:
+        self.payload["action"] = "created"
+        with (
+            patch(
+                "urllib.request.OpenerDirector.open", side_effect=URLError("offline")
+            ),
+            self.assertRaises(LinearError) as failure,
+        ):
+            self.client.event(self.payload, "workspace", "app", "team", "operator")
+        self.assertNotIsInstance(failure.exception, Rejected)

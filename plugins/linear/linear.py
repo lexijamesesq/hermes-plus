@@ -60,7 +60,11 @@ query VerifyPrompt($session: String!, $activity: String!) {
 
 
 class LinearError(RuntimeError):
-    """Linear denied access or returned insufficient evidence for an action."""
+    """Linear transport or authoritative lookup failed."""
+
+
+class Rejected(LinearError):
+    """The event or returned authority evidence disallows an action."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -148,17 +152,22 @@ class Linear:
     @staticmethod
     def _check_identity(data: dict[str, Any], workspace: str, app: str) -> None:
         viewer = _object(data.get("viewer"))
+        organization = _object(data.get("organization"))
+        if not viewer or not organization:
+            raise LinearError("Linear did not return the app and workspace.")
         if (
             not workspace
             or not app
-            or _id(data.get("organization")) != workspace
+            or organization.get("id") != workspace
             or viewer.get("id") != app
             or viewer.get("app") is not True
         ):
-            raise LinearError("The Linear OAuth app or workspace does not match.")
+            raise Rejected("The Linear OAuth app or workspace does not match.")
 
     @staticmethod
     def _check_issue(issue: dict[str, Any], team: str) -> None:
+        if not issue:
+            raise LinearError("Linear did not return the issue.")
         if (
             not team
             or _id(issue.get("team")) != team
@@ -166,9 +175,7 @@ class Linear:
             or not issue.get("identifier")
             or issue.get("archivedAt") is not None
         ):
-            raise LinearError(
-                "The issue is outside the configured team or is archived."
-            )
+            raise Rejected("The issue is outside the configured team or is archived.")
 
     def verify_issue(
         self, issue_id: str, workspace: str, app: str, team: str
@@ -178,7 +185,7 @@ class Linear:
         issue = _object(data.get("issue"))
         self._check_issue(issue, team)
         if issue_id not in (issue["id"], issue["identifier"]):
-            raise LinearError("The returned issue does not match the requested issue.")
+            raise Rejected("The returned issue does not match the requested issue.")
         return issue
 
     def event(
@@ -202,7 +209,7 @@ class Linear:
             or payload.get("organizationId") != workspace
             or payload.get("appUserId") != app
         ):
-            raise LinearError("The Linear event does not match this app and workspace.")
+            raise Rejected("The Linear event does not match this app and workspace.")
 
         query = VERIFY_EVENT if action == "created" else VERIFY_PROMPT
         data = self(
@@ -213,6 +220,8 @@ class Linear:
         )
         self._check_identity(data, workspace, app)
         session = _object(data.get("agentSession"))
+        if not session:
+            raise LinearError("Linear did not return the issue session.")
         issue = _object(session.get("issue"))
         activity = _object(data.get("agentActivity"))
         app_user = _object(session.get("appUser"))
@@ -224,12 +233,12 @@ class Linear:
             or app_user.get("app") is not True
             or session.get("archivedAt") is not None
         ):
-            raise LinearError("Wrong issue session.")
+            raise Rejected("Wrong issue session.")
         if action == "created":
             if session.get("dismissedAt") or not self._delegated_by_operator(
                 session, issue, app, operator
             ):
-                raise LinearError("No verified operator delegation.")
+                raise Rejected("No verified operator delegation.")
             return dict(
                 action=action,
                 sid=sid,
@@ -238,12 +247,14 @@ class Linear:
                 activity_id=sid,
                 stop=False,
             )
+        if not activity:
+            raise LinearError("Linear did not return the prompt activity.")
         if (
             activity.get("id") != activity_id
             or _id(activity.get("agentSession")) != sid
             or activity.get("archivedAt") is not None
         ):
-            raise LinearError("Wrong prompt.")
+            raise Rejected("Wrong prompt.")
 
         author, user = (_object(activity.get(key)) for key in ("promptAuthor", "user"))
         content = _object(activity.get("content"))
@@ -256,13 +267,13 @@ class Linear:
             or content.get("__typename") != "AgentActivityPromptContent"
             or signal not in (None, "stop")
         ):
-            raise LinearError("The activity is not an authorized human prompt.")
+            raise Rejected("The activity is not an authorized human prompt.")
         stop = signal == "stop"
         if session.get("dismissedAt") is not None and not stop:
-            raise LinearError("The Linear session is dismissed.")
+            raise Rejected("The Linear session is dismissed.")
         text = content.get("body")
         if not isinstance(text, str) or (not stop and not text.strip()):
-            raise LinearError("The Linear prompt has no usable text.")
+            raise Rejected("The Linear prompt has no usable text.")
         return dict(
             action=action,
             sid=sid,
