@@ -50,6 +50,9 @@ if [ "$mode" = lifecycle ]; then
 	hermes plugins update linear
 	assert_checkout
 	hermes plugins show linear
+	hermes plugins config linear >"$source/settings"
+	grep -q credential_provider "$source/settings"
+	grep -q read_only_recovery "$source/settings"
 	hermes plugins disable linear
 	test -d "$target"
 	enabled=$(hermes plugins list --enabled --user --plain)

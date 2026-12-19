@@ -4,3 +4,17 @@ description: Connect one Linear issue to one native Hermes Runs conversation.
 provides_tools:
   - issue_pickup
   - issue_update
+config_schema:
+  workspace: {type: string, required: true}
+  team: {type: string, required: true}
+  app: {type: string, required: true}
+  operator: {type: string, required: true}
+  credential_provider: {type: string}
+  callback_host: {type: string}
+  callback_port: {type: integer}
+  linear_endpoint: {type: string}
+  delegation: {type: boolean}
+  read_only_recovery: {type: boolean}
+  origins: {type: dict}
+  slack_dm: {type: dict}
+  jobs: {type: list}
